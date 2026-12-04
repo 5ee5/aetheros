@@ -39,6 +39,9 @@ uint32_t ext2_list_dir(ext2_fs_t *fs, uint32_t dir_ino,
    (Wraps ext2_lookup for callers that need the inode.) */
 uint32_t ext2_lookup_ino(ext2_fs_t *fs, const char *path);
 
+/* True if inode `ino` is a directory. */
+bool ext2_inode_is_dir(ext2_fs_t *fs, uint32_t ino);
+
 /* Write up to `size` bytes to inode `ino` starting at byte offset `off`.
    Allocates data blocks as needed.  Returns bytes written or <0 on error. */
 int64_t ext2_write(ext2_fs_t *fs, uint32_t ino, uint64_t off,
@@ -62,7 +65,8 @@ bool ext2_rmdir(ext2_fs_t *fs, const char *path);
    it is replaced. Returns true on success. */
 bool ext2_rename(ext2_fs_t *fs, const char *old_path, const char *new_path);
 
-/* Truncate inode `ino` to zero length (frees all data blocks). */
+/* Truncate inode `ino` to zero length (frees all data blocks).  Refuses a
+   directory. */
 bool ext2_truncate(ext2_fs_t *fs, uint32_t ino);
 
 /* Read i_mode, i_uid, and i_gid from inode `ino`. Returns true on success. */

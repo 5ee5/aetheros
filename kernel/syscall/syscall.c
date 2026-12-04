@@ -277,7 +277,7 @@ static int64_t sys_open(uint64_t path_virt, uint64_t flags, uint64_t mode)
     }
 
     int vfd = vfs_open_ex(path, (int)flags);
-    if (vfd < 0) return -2; /* ENOENT */
+    if (vfd < 0) return vfd; /* negative errno from the VFS */
     fd_table_t *fds = current_fds();
     if (!fds) { vfs_close(vfd); return -9; }
     int fd = fd_alloc(fds, vfd);

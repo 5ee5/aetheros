@@ -9,10 +9,12 @@
 /* Mount the root filesystem (backed by the first AHCI disk + GPT partition 0 + ext2). */
 bool vfs_init(void);
 
-/* Open a file by absolute path.  Returns a kernel fd cookie (≥0) or <0 on error. */
+/* Open a file read-only by absolute path.  Returns a kernel fd cookie (≥0) or
+   <0 on error. */
 int vfs_open(const char *path);
 
-/* Read up to `size` bytes from an open fd into `buf`. Returns bytes read or <0. */
+/* Read up to `size` bytes from an open fd into `buf`. Returns bytes read or <0;
+   -9 (EBADF) if the descriptor was opened write-only. */
 int64_t vfs_read(int fd, void *buf, uint32_t size);
 
 /* Close a kernel fd. */
@@ -26,10 +28,15 @@ uint64_t vfs_file_size(const char *path);
    Returns bytes written (not including NUL), 0 on error. */
 uint32_t vfs_listdir(const char *path, char *buf, uint32_t bufsz, uint32_t flags);
 
-/* Write up to `size` bytes from `buf` to open fd.  Returns bytes written or <0. */
+/* Write up to `size` bytes from `buf` to open fd.  Returns bytes written or <0;
+   -9 (EBADF) if the descriptor was not opened for writing. */
 int64_t vfs_write(int fd, const void *buf, uint32_t size);
 
-/* Open (or create if O_CREAT) a file.  flags: 0=read, 1=write, 0x40=O_CREAT. */
+/* Open (or create if O_CREAT) a file.  flags are the open(2) bits: access mode
+   in the low two (0=read, 1=write, 2=both), 0x40=O_CREAT, 0x200=O_TRUNC,
+   0x400=O_APPEND.  The access mode is remembered and enforced by vfs_read and
+   vfs_write.  Returns a kernel fd cookie (>=0) or a negative errno: -2 ENOENT,
+   -13 EACCES, -21 EISDIR (directories cannot be opened), -22 EINVAL, -23 ENFILE. */
 int vfs_open_ex(const char *path, int flags);
 
 /* Create a regular file at `path`.  Returns 0 on success or -1 on error. */

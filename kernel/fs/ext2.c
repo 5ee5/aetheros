@@ -274,6 +274,21 @@ static bool write_bgd(ext2_fs_t *fs, uint32_t g, const ext2_bgd_t *bgd)
     return ok;
 }
 
+/* Keep the group's directory count in step with mkdir and rmdir.  It was never
+   touched, so every directory created here left the descriptor disagreeing
+   with the inode table (e2fsck: "Directories count wrong for group").  The
+   count is advisory -- allocators use it to spread directories out -- but a
+   filesystem this kernel has written to should still check clean. */
+static void bgd_adjust_dirs(ext2_fs_t *fs, uint32_t ino, int delta)
+{
+    uint32_t g = (ino - 1) / fs->inodes_per_group;
+    ext2_bgd_t bgd;
+    if (!read_bgd(fs, g, &bgd, NULL, NULL)) return;
+    if (delta < 0 && bgd.bg_used_dirs_count == 0) return;
+    bgd.bg_used_dirs_count = (uint16_t)(bgd.bg_used_dirs_count + delta);
+    write_bgd(fs, g, &bgd);
+}
+
 /* Allocate a data block.  Returns block number or 0 on failure. */
 static uint32_t alloc_block(ext2_fs_t *fs)
 {
@@ -779,12 +794,26 @@ bool ext2_lookup(ext2_fs_t *fs, const char *path, uint32_t *inode_out)
         /* Extract next component. */
         const char *slash = p;
         while (*slash && *slash != '/') ++slash;
-        uint8_t name_len = (uint8_t)(slash - p);
-        if (name_len == 0) { p = slash + 1; continue; }
+        /* Measure in full width before narrowing.  This used to be assigned
+           straight to a uint8_t, so a 256-character component had length 0: it
+           was skipped as if it were an empty "//" (making "/a/<256 chars>"
+           resolve to "/a"), and when it was the last component `slash + 1`
+           stepped past the terminating NUL and the walk continued through
+           whatever followed the string.  An ext2 name cannot exceed 255 bytes,
+           so a longer component simply does not exist. */
+        uint64_t comp_len = (uint64_t)(slash - p);
+        if (comp_len > 255U) return false;
+        uint8_t name_len = (uint8_t)comp_len;
+        if (name_len == 0) { p = (*slash) ? slash + 1 : slash; continue; }
 
         /* Read current directory inode. */
         ext2_inode_t ino;
         if (!read_inode(fs, cur_ino, &ino)) return false;
+        /* Only a directory has entries to search.  Without this the data blocks
+           of a regular file were parsed as directory entries, so "/file/x"
+           could resolve to whatever inode number the file's bytes happened to
+           spell -- contents a user controls. */
+        if ((ino.i_mode & 0xf000U) != EXT2_IMODE_DIR) return false;
 
         /* Search every block of the directory, direct and indirect. */
         uint32_t found = 0;
@@ -877,6 +906,26 @@ uint32_t ext2_lookup_ino(ext2_fs_t *fs, const char *path)
 {
     uint32_t ino = 0;
     if (!ext2_lookup(fs, path, &ino)) return 0;
+    return ino;
+}
+
+bool ext2_inode_is_dir(ext2_fs_t *fs, uint32_t ino)
+{
+    ext2_inode_t inode;
+    if (!fs || !read_inode(fs, ino, &inode)) return false;
+    return (inode.i_mode & 0xf000U) == EXT2_IMODE_DIR;
+}
+
+/* Resolve the directory a new name is about to be added to.  ext2_lookup only
+   insists that the components it walks *through* are directories; the last one
+   may be anything, and here the last one is the parent.  Adding an entry to a
+   regular file wrote a directory record over the start of its data (`touch
+   /bin/uname/x` succeeded), so every caller that creates a name comes through
+   here.  Returns 0 if the path is missing or is not a directory. */
+static uint32_t lookup_parent_dir(ext2_fs_t *fs, const char *parent)
+{
+    uint32_t ino = ext2_lookup_ino(fs, parent);
+    if (!ino || !ext2_inode_is_dir(fs, ino)) return 0;
     return ino;
 }
 
@@ -1170,6 +1219,10 @@ bool ext2_truncate(ext2_fs_t *fs, uint32_t ino)
     if (!fs || ino < 2) return false;
     ext2_inode_t inode;
     if (!read_inode(fs, ino, &inode)) return false;
+    /* Truncating a directory frees the blocks holding "." and ".." and every
+       entry in it: the directory then lists as empty while all its files stay
+       allocated and unreachable.  That is how `cp file /bin` emptied /bin. */
+    if ((inode.i_mode & 0xf000U) == EXT2_IMODE_DIR) return false;
 
     free_inode_blocks(fs, &inode);
     inode.i_size   = 0;
@@ -1183,7 +1236,7 @@ uint32_t ext2_create(ext2_fs_t *fs, const char *path, uint32_t uid, uint32_t gid
     char parent[PATH_SPLIT_MAX], name[PATH_SPLIT_MAX];
     if (!path_split(path, parent, name)) return 0;
 
-    uint32_t parent_ino = ext2_lookup_ino(fs, parent);
+    uint32_t parent_ino = lookup_parent_dir(fs, parent);
     if (!parent_ino) return 0;
 
     /* Check if already exists. */
@@ -1214,7 +1267,7 @@ uint32_t ext2_mkdir(ext2_fs_t *fs, const char *path, uint32_t uid, uint32_t gid)
     char parent[PATH_SPLIT_MAX], name[PATH_SPLIT_MAX];
     if (!path_split(path, parent, name)) return 0;
 
-    uint32_t parent_ino = ext2_lookup_ino(fs, parent);
+    uint32_t parent_ino = lookup_parent_dir(fs, parent);
     if (!parent_ino) return 0;
 
     if (ext2_lookup_ino(fs, path)) return 0; /* already exists */
@@ -1249,6 +1302,7 @@ uint32_t ext2_mkdir(ext2_fs_t *fs, const char *path, uint32_t uid, uint32_t gid)
         par.i_links_count++;
         write_inode(fs, parent_ino, &par);
     }
+    bgd_adjust_dirs(fs, ino, +1);
 
     return ino;
 }
@@ -1313,6 +1367,7 @@ bool ext2_rmdir(ext2_fs_t *fs, const char *path)
     inode.i_links_count = 0;
     write_inode(fs, ino, &inode);
     free_inode(fs, ino);
+    bgd_adjust_dirs(fs, ino, -1);
 
     /* The child's ".." no longer references the parent. */
     ext2_inode_t pinode;
@@ -1340,12 +1395,27 @@ bool ext2_rename(ext2_fs_t *fs, const char *old_path, const char *new_path)
     if (!path_split(new_path, dst_parent, dst_name)) return false;
 
     uint32_t src_parent_ino = ext2_lookup_ino(fs, src_parent);
-    uint32_t dst_parent_ino = ext2_lookup_ino(fs, dst_parent);
+    uint32_t dst_parent_ino = lookup_parent_dir(fs, dst_parent);
     if (!src_parent_ino || !dst_parent_ino) return false;
 
     ext2_inode_t src_inode;
     if (!read_inode(fs, src_ino, &src_inode)) return false;
     uint8_t ftype = ((src_inode.i_mode & 0xF000u) == 0x4000u) ? 2 : 1;
+
+    /* A directory cannot be moved into itself or anything beneath it.  Doing so
+       links the directory under one of its own descendants and then removes the
+       only entry that reached it from the root: `mv /t /t/s/x` left the whole
+       subtree allocated and unreachable.  Both paths are normalized absolute
+       paths (vfs_resolve), there are no symlinks and no hard links to
+       directories, so "new_path lies under old_path" is exactly "old_path is a
+       prefix of new_path ending at a component boundary". */
+    if (ftype == 2) {
+        uint64_t old_len = strlen(old_path);
+        if (strlen(new_path) >= old_len &&
+            memcmp(new_path, old_path, old_len) == 0 &&
+            (new_path[old_len] == '/' || new_path[old_len] == '\0'))
+            return false;
+    }
 
     /* If dest exists, remove it (files only; refuse to overwrite a dir). */
     uint32_t dst_ino = ext2_lookup_ino(fs, new_path);
@@ -1388,6 +1458,21 @@ bool ext2_rename(ext2_fs_t *fs, const char *old_path, const char *new_path)
                 if (updated) break;
             }
             kfree(blk);
+        }
+
+        /* The moved directory's ".." is a link to its parent, so that link has
+           moved too.  Leaving the counts alone made the old parent's count one
+           too high for good and the new parent's one too low -- low enough that
+           removing its other subdirectories could take it to zero while it
+           still existed. */
+        ext2_inode_t par;
+        if (read_inode(fs, src_parent_ino, &par)) {
+            if (par.i_links_count > 0) par.i_links_count--;
+            write_inode(fs, src_parent_ino, &par);
+        }
+        if (read_inode(fs, dst_parent_ino, &par)) {
+            par.i_links_count++;
+            write_inode(fs, dst_parent_ino, &par);
         }
     }
 
