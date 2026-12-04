@@ -39,6 +39,8 @@ extern thread_exit
 %macro SCHED_ENTRY 2
 global %1
 %1:
+    cld                 ; C ABI: DF clear.  The interrupted code may have set it;
+                        ; iretq restores its RFLAGS.
     push rax
     push rbx
     push rcx
