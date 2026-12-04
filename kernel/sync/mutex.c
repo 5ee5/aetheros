@@ -7,9 +7,25 @@
 #include "sched/thread.h"
 #include "sync/spinlock.h"
 
+/* m->lock is always taken with interrupts off.  It is held only for a handful of
+   instructions, but its holder must not be descheduled while it has it:
+
+   - In mutex_lock, a timer tick between `cur->state = THREAD_BLOCKED` and the
+     release took the thread off its CPU for good — BLOCKED threads are not
+     requeued — still holding m->lock.  The owner's mutex_unlock then spun on
+     m->lock forever, and it was the only thing that could have woken the
+     blocked thread.  The interrupts-off window used to open only *after* the
+     release.
+   - Anywhere else, a preempted holder made every other CPU that wanted the
+     mutex spin until the holder was next scheduled.
+
+   Interrupts stay off from before BLOCKED is set until the yield has switched
+   the thread out (int $SCHED_YIELD_VECTOR works with IF clear, and the frame it
+   resumes from has IF clear), and the caller's interrupt state is restored on
+   the way out rather than being forced on. */
 void mutex_lock(mutex_t *m)
 {
-	spinlock_acquire(&m->lock);
+	uint64_t f = spinlock_acquire_irqsave(&m->lock);
 	while (m->locked) {
 		struct thread *cur = sched_current();
 		/* Add to wait list and mark blocked.  mutex_next, not wait_next: the
@@ -19,35 +35,31 @@ void mutex_lock(mutex_t *m)
 		   entering mutex_lock must not have DEAD overwritten with BLOCKED, or
 		   a later unlock resurrects the corpse onto the run queue. */
 		if (cur->state == THREAD_DEAD) {
-			spinlock_release(&m->lock);
+			spinlock_release_irqrestore(&m->lock, f);
 			SCHED_YIELD();
 			return;
 		}
 		cur->mutex_next = m->waiters;
 		m->waiters      = cur;
 		cur->state      = THREAD_BLOCKED;
+		/* Drop the lock but not the interrupts-off window: nothing may
+		   preempt between marking BLOCKED and yielding.  A concurrent unlock
+		   that pops us in this gap waits in sched_wake until we are off the
+		   CPU, so the wakeup is not lost. */
 		spinlock_release(&m->lock);
-
-		/* Disable interrupts so the timer cannot preempt between here
-		   and int $SCHED_YIELD_VECTOR, preventing a double-enqueue race where a
-		   concurrent wakeup sets state=READY before we sleep. */
-		__asm__ volatile("cli" ::: "memory");
 		SCHED_YIELD();
-		/* iretq restored RFLAGS with IF=0 (we called cli before int).
-		   Re-enable interrupts now that we're awake. */
-		__asm__ volatile("sti" ::: "memory");
-
+		/* Woken, with interrupts still off.  Re-test under the lock. */
 		spinlock_acquire(&m->lock);
 	}
 	m->locked = true;
 	m->owner  = sched_current();
 	if (m->owner) m->owner->locks_held++;
-	spinlock_release(&m->lock);
+	spinlock_release_irqrestore(&m->lock, f);
 }
 
 void mutex_unlock(mutex_t *m)
 {
-	spinlock_acquire(&m->lock);
+	uint64_t f = spinlock_acquire_irqsave(&m->lock);
 	m->locked = false;
 	if (m->owner && m->owner->locks_held > 0) m->owner->locks_held--;
 	m->owner  = NULL;
@@ -66,7 +78,7 @@ void mutex_unlock(mutex_t *m)
 		struct thread *woken = m->waiters;
 		m->waiters        = woken->mutex_next;
 		woken->mutex_next = NULL;
-		spinlock_release(&m->lock);
+		spinlock_release_irqrestore(&m->lock, f);
 
 		bool made_runnable = sched_wake(woken);
 
@@ -74,21 +86,21 @@ void mutex_unlock(mutex_t *m)
 			return;
 		}
 		/* That one could not take the wakeup; try the next. */
-		spinlock_acquire(&m->lock);
+		f = spinlock_acquire_irqsave(&m->lock);
 	}
-	spinlock_release(&m->lock);
+	spinlock_release_irqrestore(&m->lock, f);
 }
 
 bool mutex_try_lock(mutex_t *m)
 {
-	spinlock_acquire(&m->lock);
+	uint64_t f = spinlock_acquire_irqsave(&m->lock);
 	if (m->locked) {
-		spinlock_release(&m->lock);
+		spinlock_release_irqrestore(&m->lock, f);
 		return false;
 	}
 	m->locked = true;
 	m->owner  = sched_current();
 	if (m->owner) m->owner->locks_held++;
-	spinlock_release(&m->lock);
+	spinlock_release_irqrestore(&m->lock, f);
 	return true;
 }
