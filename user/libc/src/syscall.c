@@ -118,7 +118,11 @@ int pipe(int pipefd[2])
 
 long listdir(const char *path, char *buf, long bufsz)
 {
-    return __sc3(600, (long)path, (long)buf, bufsz);
+    /* Four arguments, not three: the kernel reads a flags word from r10, and
+       leaving it unset passed whatever the caller last had in that register.
+       When bit 0 happened to be set the listing included "." and "..", and
+       `find` then descended into "." without end. */
+    return __sc4(600, (long)path, (long)buf, bufsz, 0L);
 }
 
 long listdir_all(const char *path, char *buf, long bufsz)
