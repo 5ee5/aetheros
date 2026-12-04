@@ -153,6 +153,64 @@ static void defer_victim(void *arg)
 	thread_exit();
 }
 
+/* ---- A kill must not land on a thread that is inside the kernel -------- */
+
+static volatile uint32_t gate_ready;
+static volatile uint32_t gate_go;
+static volatile uint32_t gate_done;
+static volatile uint32_t gate_saw_kill;
+
+/* Stands in for a user thread in a syscall: it crosses the kernel boundary the
+   way syscall_dispatch does, then blocks.  With arg set it waits for the test's
+   signal before sleeping, so the kill is certain to arrive before the sleep
+   starts; otherwise it waits after, so the kill most likely finds it asleep.
+   Either way it cannot exit until signalled, which keeps the struct alive while
+   the test inspects it. */
+static void gate_inside_victim(void *arg)
+{
+	struct thread *self = sched_enter_kernel();
+	gate_ready = 1U;
+	if (arg != NULL) {
+		while (!gate_go) {
+			thread_yield();
+		}
+	}
+	/* A minute: far longer than the test waits.  A deferred kill has to cut
+	   this short, or the victim never reaches the exit where it takes effect. */
+	sched_sleep_ms(60000);
+	if (arg == NULL) {
+		while (!gate_go) {
+			thread_yield();
+		}
+	}
+	if (sched_leave_kernel(self)) {
+		gate_saw_kill = 1U;
+	}
+	gate_done = 1U;
+	thread_exit();
+}
+
+static volatile uint32_t park_ready;
+static volatile uint32_t park_go;
+static volatile uint32_t park_passed;
+
+/* Stands in for a user thread running user code: outside the kernel, so a kill
+   takes effect at once, but still on its CPU until the next tick — long enough
+   to reach a syscall.  The boundary must stop it there. */
+static void gate_outside_victim(void *arg)
+{
+	(void)arg;
+	park_ready = 1U;
+	while (!park_go) {
+		__asm__ volatile("pause" ::: "memory");
+	}
+	(void)sched_enter_kernel();
+	/* Unreachable once killed: this is the "syscall" a dead thread used to run,
+	   taking vfs_lock and being reaped with it held. */
+	__sync_add_and_fetch(&park_passed, 1U);
+	thread_exit();
+}
+
 /* ---- Test runner ------------------------------------------------------- */
 
 /* ---- Threads must actually run on more than one CPU ----------------------- */
@@ -395,6 +453,58 @@ void test_sched_run(void)
 	   the assertion the filesystem wedge would have failed. */
 	KTEST_ASSERT(mutex_try_lock(&defer_mutex));
 	mutex_unlock(&defer_mutex);
+
+	/* --- Killing a thread inside the kernel is deferred, lock or no lock ---
+	   locks_held is only a snapshot.  A victim running a syscall on another CPU
+	   was marked DEAD while it held nothing, kept running until its next tick,
+	   took vfs_lock in that window and was reaped as its owner — after which
+	   every file operation on the machine blocked forever.  Once a thread has
+	   crossed into the kernel the kill must wait for it to come back out.
+
+	   Run twice: first with the kill landing (in all likelihood) while the
+	   victim is asleep, then with it certain to land before the sleep starts.
+	   Either way the minute-long sleep has to end early, or the kill would
+	   never be acted on. */
+	for (uintptr_t before_sleep = 0; before_sleep < 2U; ++before_sleep) {
+		gate_ready = gate_go = gate_done = gate_saw_kill = 0;
+
+		__asm__ volatile("sti" ::: "memory");
+		struct thread *inside = thread_create(gate_inside_victim, (void *)before_sleep);
+		KTEST_ASSERT(inside != NULL);
+		KTEST_WAIT_MS(gate_ready, KTEST_WAIT_WW);
+		if (!before_sleep) {
+			for (uint32_t i = 0; i < 8U; ++i) {
+				thread_yield();
+			}
+		}
+		KTEST_ASSERT(sched_kill(inside) == false);   /* deferred */
+		KTEST_ASSERT(inside->kill_pending);
+		KTEST_ASSERT(inside->state != THREAD_DEAD);
+		gate_go = 1U;
+		KTEST_WAIT_MS(gate_done, KTEST_WAIT_WW);
+		__asm__ volatile("cli" ::: "memory");
+		KTEST_ASSERT(gate_done == 1U);      /* the sleep was cut short */
+		KTEST_ASSERT(gate_saw_kill == 1U);  /* and the exit saw the kill */
+	}
+	/* The flag is per-thread: none of that may have marked the killer. */
+	KTEST_ASSERT(!sched_kill_pending());
+
+	/* --- A thread killed outside the kernel never gets in ---
+	   The victim spins on another CPU the way user code does.  Killing it
+	   succeeds immediately, but it keeps its CPU until the next tick; released
+	   in that window it heads straight for the kernel boundary, which must not
+	   let it through. */
+	park_ready = park_go = park_passed = 0;
+
+	__asm__ volatile("sti" ::: "memory");
+	struct thread *outside = thread_create(gate_outside_victim, NULL);
+	KTEST_ASSERT(outside != NULL);
+	KTEST_WAIT_MS(park_ready, KTEST_WAIT_WW);
+	KTEST_ASSERT(sched_kill(outside) == true);
+	park_go = 1U;
+	sched_sleep_ms(50);
+	__asm__ volatile("cli" ::: "memory");
+	KTEST_ASSERT(park_passed == 0U);
 
 	test_smp_threads_run_on_all_cpus();
 }
