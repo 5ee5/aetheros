@@ -78,6 +78,141 @@ static void test_vfs_concurrency(void)
     KTEST_ASSERT(errs == 0);
 }
 
+/* ---- Descriptor access modes, directories, and path components ----------- */
+
+#define T_O_RDONLY 0
+#define T_O_WRONLY 1
+#define T_O_RDWR   2
+#define T_O_CREAT  0x40
+#define T_O_TRUNC  0x200
+
+static void test_vfs_access_and_types(uint64_t hello_size)
+{
+    char buf[8];
+
+    /* --- A descriptor does only what it was opened for ---
+       Permission is checked at open against the requested access, so the
+       access must stick to the descriptor.  It did not: a file opened O_RDONLY
+       could be written, and any user able to read /etc/passwd could rewrite
+       it. */
+    int rd = vfs_open_ex("/hello.txt", T_O_RDONLY);
+    KTEST_ASSERT(rd >= 0);
+    if (rd >= 0) {
+        KTEST_ASSERT(vfs_write(rd, "X", 1) < 0);
+        KTEST_ASSERT(vfs_read(rd, buf, 1) == 1);   /* reading still works */
+        vfs_close(rd);
+    }
+    /* vfs_open is the read-only convenience form and must behave the same. */
+    rd = vfs_open("/hello.txt");
+    KTEST_ASSERT(rd >= 0);
+    if (rd >= 0) {
+        KTEST_ASSERT(vfs_write(rd, "X", 1) < 0);
+        vfs_close(rd);
+    }
+    KTEST_ASSERT(vfs_file_size("/hello.txt") == hello_size);
+
+    int wr = vfs_open_ex("/ktest_acc.txt", T_O_WRONLY | T_O_CREAT);
+    KTEST_ASSERT(wr >= 0);
+    if (wr >= 0) {
+        KTEST_ASSERT(vfs_write(wr, "abc", 3) == 3);
+        KTEST_ASSERT(vfs_read(wr, buf, 1) < 0);    /* write-only: no reading */
+        vfs_close(wr);
+    }
+    int rw = vfs_open_ex("/ktest_acc.txt", T_O_RDWR);
+    KTEST_ASSERT(rw >= 0);
+    if (rw >= 0) {
+        KTEST_ASSERT(vfs_read(rw, buf, 3) == 3);
+        KTEST_ASSERT(buf[0] == 'a' && buf[2] == 'c');
+        KTEST_ASSERT(vfs_write(rw, "d", 1) == 1);
+        vfs_close(rw);
+    }
+    KTEST_ASSERT(vfs_file_size("/ktest_acc.txt") == 4);
+    /* 3 is not an access mode. */
+    KTEST_ASSERT(vfs_open_ex("/ktest_acc.txt", 3) < 0);
+
+    /* --- A directory cannot be opened as a file ---
+       `cp /etc/passwd /bin` opened /bin O_WRONLY|O_TRUNC: the truncate freed
+       the blocks holding its entries and the write went over what was left, so
+       /bin listed empty and nothing in it could be run. */
+    KTEST_ASSERT(vfs_mkdir("/ktest_d") == 0);
+    KTEST_ASSERT(vfs_creat("/ktest_d/keep") == 0);
+    KTEST_ASSERT(vfs_open_ex("/ktest_d", T_O_WRONLY | T_O_TRUNC) < 0);
+    KTEST_ASSERT(vfs_open_ex("/ktest_d", T_O_RDWR) < 0);
+    KTEST_ASSERT(vfs_open_ex("/ktest_d", T_O_RDONLY) < 0);
+    KTEST_ASSERT(vfs_open("/ktest_d") < 0);
+    /* Its contents survived the attempts. */
+    KTEST_ASSERT(vfs_file_size("/ktest_d/keep") != UINT64_MAX);
+
+    /* --- A regular file is not a directory ---
+       ext2_lookup searched whatever inode it was standing on, so a file's data
+       blocks were parsed as directory entries, and creating "/file/x" wrote a
+       directory record over the start of the file. */
+    KTEST_ASSERT(vfs_creat("/ktest_acc.txt/x") != 0);
+    KTEST_ASSERT(vfs_mkdir("/ktest_acc.txt/d") != 0);
+    KTEST_ASSERT(vfs_file_size("/ktest_acc.txt/x") == UINT64_MAX);
+    KTEST_ASSERT(vfs_rename("/ktest_d/keep", "/ktest_acc.txt/moved") != 0);
+    KTEST_ASSERT(vfs_file_size("/ktest_d/keep") != UINT64_MAX);
+    /* The file is intact: same size, same first byte. */
+    KTEST_ASSERT(vfs_file_size("/ktest_acc.txt") == 4);
+    rd = vfs_open("/ktest_acc.txt");
+    KTEST_ASSERT(rd >= 0);
+    if (rd >= 0) {
+        KTEST_ASSERT(vfs_read(rd, buf, 1) == 1 && buf[0] == 'a');
+        vfs_close(rd);
+    }
+
+    /* --- A 256-character component is too long, not empty ---
+       The length was narrowed to a uint8_t before it was tested, so 256 became
+       0: the component was skipped as though it were "//", and as the last
+       component the walk stepped past the terminating NUL. */
+    static char over[1 + 9 + 256 + 1];
+    uint32_t n = 0;
+    for (const char *c = "/ktest_d/"; *c; ++c) over[n++] = *c;
+    for (uint32_t i = 0; i < 256U; ++i) over[n++] = 'a';
+    over[n] = '\0';
+    ext2_stat_t st;
+    KTEST_ASSERT(vfs_stat(over, &st) != 0);              /* not "/ktest_d" */
+    KTEST_ASSERT(vfs_file_size(over) == UINT64_MAX);
+    KTEST_ASSERT(vfs_creat(over) != 0);
+
+    /* --- A directory cannot be moved into its own subtree ---
+       `mv /t /t/s/x` linked /t beneath its own child and removed the only entry
+       that reached it from the root: the whole subtree stayed allocated and
+       became unreachable. */
+    KTEST_ASSERT(vfs_mkdir("/ktest_d/s") == 0);
+    KTEST_ASSERT(vfs_rename("/ktest_d", "/ktest_d/s/x") != 0);
+    KTEST_ASSERT(vfs_rename("/ktest_d", "/ktest_d/x") != 0);
+    KTEST_ASSERT(vfs_file_size("/ktest_d/keep") != UINT64_MAX);   /* still reachable */
+
+    /* A destination that merely shares a name prefix is a different directory,
+       and a real cross-directory move must carry the ".." link with it: the old
+       parent loses a link, the new parent gains one. */
+    KTEST_ASSERT(vfs_mkdir("/ktest_d2") == 0);
+    ext2_stat_t root_before, root_after, d2;
+    KTEST_ASSERT(vfs_stat("/", &root_before) == 0);
+    KTEST_ASSERT(vfs_rename("/ktest_d", "/ktest_d2/moved") == 0);
+    KTEST_ASSERT(vfs_stat("/", &root_after) == 0);
+    KTEST_ASSERT(vfs_stat("/ktest_d2", &d2) == 0);
+    KTEST_ASSERT(root_after.nlink + 1U == root_before.nlink);
+    KTEST_ASSERT(d2.nlink == 3U);                /* ".", its own entry, moved/.. */
+    KTEST_ASSERT(vfs_file_size("/ktest_d") == UINT64_MAX);
+    KTEST_ASSERT(vfs_file_size("/ktest_d2/moved/keep") != UINT64_MAX);
+
+    /* Clean up; rmdir of each level also proves the counts are consistent
+       enough for the tree to be taken apart again. */
+    KTEST_ASSERT(vfs_unlink("/ktest_d2/moved/keep") == 0);
+    KTEST_ASSERT(vfs_rmdir("/ktest_d2/moved/s") == 0);
+    KTEST_ASSERT(vfs_rmdir("/ktest_d2/moved") == 0);
+    KTEST_ASSERT(vfs_stat("/ktest_d2", &d2) == 0);
+    KTEST_ASSERT(d2.nlink == 2U);
+    KTEST_ASSERT(vfs_rmdir("/ktest_d2") == 0);
+    KTEST_ASSERT(vfs_unlink("/ktest_acc.txt") == 0);
+    /* Both test directories are gone from the root now: one moved out, one
+       removed. */
+    KTEST_ASSERT(vfs_stat("/", &root_after) == 0);
+    KTEST_ASSERT(root_after.nlink + 2U == root_before.nlink);
+}
+
 void test_vfs_run(void)
 {
     ktest_suite("vfs");
@@ -265,6 +400,8 @@ void test_vfs_run(void)
         }
         KTEST_ASSERT(vfs_rmdir("/ktest_big") == 0);
     }
+
+    test_vfs_access_and_types(sz);
 
     test_vfs_concurrency();
 }

@@ -58,10 +58,25 @@ void syscall_init(void)
     /* LSTAR = syscall entry RIP. */
     wrmsr(IA32_LSTAR, (uint64_t)(uintptr_t)syscall_entry);
 
-    /* FMASK: clear IF and AC on SYSCALL entry.  Clearing AC matters for SMAP —
-       otherwise userland could set AC itself and enter the kernel with the
-       user-access barrier already disabled. */
-    wrmsr(IA32_FMASK, 0x200ULL | 0x40000ULL);
+    /* FMASK: flags the CPU clears on SYSCALL entry.  Everything here is a flag
+       userland can set for itself and the kernel cannot tolerate inheriting:
+
+         IF (0x200)    the entry stub runs on the user stack until it has loaded
+                       the kernel one; an interrupt there would use it.
+         AC (0x40000)  set, it disables SMAP — userland could enter the kernel
+                       with the user-access barrier already down.
+         DF (0x400)    the C ABI requires it clear.  copy_to_user/copy_from_user
+                       are `rep movsb`; entered with DF set they copy *downwards*
+                       from the buffer's first byte, reading or overwriting the
+                       kernel memory below it instead of the buffer.
+         TF (0x100)    set, the CPU raises #DB after the first instruction of
+                       the entry stub — in ring 0, before swapgs, still on the
+                       user stack.
+         NT (0x4000)   an iretq executed with it set takes #GP.
+
+       RFLAGS is restored from R11 by SYSRET, so userland gets its own values
+       back. */
+    wrmsr(IA32_FMASK, 0x100ULL | 0x200ULL | 0x400ULL | 0x4000ULL | 0x40000ULL);
 
     serial_write("syscall: SYSCALL/SYSRET enabled\n");
 }
@@ -277,7 +292,7 @@ static int64_t sys_open(uint64_t path_virt, uint64_t flags, uint64_t mode)
     }
 
     int vfd = vfs_open_ex(path, (int)flags);
-    if (vfd < 0) return -2; /* ENOENT */
+    if (vfd < 0) return vfd; /* negative errno from the VFS */
     fd_table_t *fds = current_fds();
     if (!fds) { vfs_close(vfd); return -9; }
     int fd = fd_alloc(fds, vfd);

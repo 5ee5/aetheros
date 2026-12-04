@@ -59,9 +59,29 @@ void test_vfsperm_run(void)
     /* Displacing a setuid binary is the same escalation by another route. */
     KTEST_ASSERT(vfs_rename("/bin/sudo", "/bin/ktest_evil") != 0);
 
+    /* /etc/passwd is 0644 root: uid 1000 may read it and nothing else.  Read
+       access used to be enough to destroy it two ways -- writing through a
+       descriptor opened O_RDONLY, and O_RDONLY|O_TRUNC, which was checked as a
+       read and performed as a truncate. */
+    uint64_t passwd_size = vfs_file_size("/etc/passwd");
+    KTEST_ASSERT(vfs_open_ex("/etc/passwd", 1 /* O_WRONLY */) < 0);
+    KTEST_ASSERT(vfs_open_ex("/etc/passwd", 2 /* O_RDWR */) < 0);
+    KTEST_ASSERT(vfs_open_ex("/etc/passwd", 0x200 /* O_RDONLY|O_TRUNC */) < 0);
+    int ro = vfs_open_ex("/etc/passwd", 0 /* O_RDONLY */);
+    KTEST_ASSERT(ro >= 0);
+    if (ro >= 0) {
+        KTEST_ASSERT(vfs_write(ro, "X", 1) < 0);
+        vfs_close(ro);
+    }
+    KTEST_ASSERT(vfs_file_size("/etc/passwd") == passwd_size);
+    /* /etc/shadow is 0600 root: not even readable. */
+    if (vfs_file_size("/etc/shadow") != UINT64_MAX)
+        KTEST_ASSERT(vfs_open_ex("/etc/shadow", 0) < 0);
+
     /* The denials above must not have mutated anything. */
     self->process = saved;
     KTEST_ASSERT(vfs_file_size("/etc/passwd") != UINT64_MAX);
+    KTEST_ASSERT(vfs_file_size("/etc/passwd") == passwd_size);
     KTEST_ASSERT(vfs_file_size("/etc/ktest_evil") == UINT64_MAX);
 
     /* Root is still allowed: create then remove, leaving the tree unchanged. */

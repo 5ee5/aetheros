@@ -84,9 +84,32 @@ static bool ahci_blkdev_write(blkdev_t *self, uint64_t lba, uint32_t count, cons
 
 typedef struct {
     bool     in_use;
+    /* What the descriptor was opened for.  Permission is checked once, at open,
+       against the access that was asked for -- so the access has to be
+       remembered, or the check means nothing: a file opened O_RDONLY (which
+       needs only read permission) could be written through, and any user who
+       could read /etc/passwd could rewrite it. */
+    bool     can_read;
+    bool     can_write;
     uint32_t inode;
     uint64_t offset;
 } vfs_file_t;
+
+/* Errors returned by the open/read/write entry points, as negative errno. */
+#define VFS_ENOENT  (-2)
+#define VFS_EBADF   (-9)
+#define VFS_EACCES  (-13)
+#define VFS_EISDIR  (-21)
+#define VFS_EINVAL  (-22)
+#define VFS_ENFILE  (-23)
+
+/* open(2) flag bits, as passed straight through from userspace. */
+#define VFS_O_ACCMODE 3
+#define VFS_O_WRONLY  1
+#define VFS_O_RDWR    2
+#define VFS_O_CREAT   0x40
+#define VFS_O_TRUNC   0x200
+#define VFS_O_APPEND  0x400
 
 static vfs_file_t s_files[VFS_MAX_OPEN];
 
@@ -382,12 +405,15 @@ int vfs_open(const char *path)
 
     uint32_t ino;
     if (!ext2_lookup(s_root_fs, path, &ino)) return -1;
+    if (ext2_inode_is_dir(s_root_fs, ino)) return -1;   /* see vfs_open_ex */
 
     for (int i = 0; i < VFS_MAX_OPEN; ++i) {
         if (!s_files[i].in_use) {
-            s_files[i].in_use = true;
-            s_files[i].inode  = ino;
-            s_files[i].offset = 0;
+            s_files[i].in_use    = true;
+            s_files[i].can_read  = true;
+            s_files[i].can_write = false;
+            s_files[i].inode     = ino;
+            s_files[i].offset    = 0;
             return i;
         }
     }
@@ -399,6 +425,7 @@ int64_t vfs_read(int fd, void *buf, uint32_t size)
     VFS_LOCK();
     if (fd < 0 || fd >= VFS_MAX_OPEN || !s_files[fd].in_use) return -1;
     vfs_file_t *f = &s_files[fd];
+    if (!f->can_read) return VFS_EBADF;
     int64_t n = ext2_read(s_root_fs, f->inode, f->offset, buf, size);
     if (n > 0) f->offset += (uint64_t)n;
     return n;
@@ -440,6 +467,7 @@ int64_t vfs_write(int fd, const void *buf, uint32_t size)
     VFS_LOCK();
     if (fd < 0 || fd >= VFS_MAX_OPEN || !s_files[fd].in_use) return -1;
     vfs_file_t *f = &s_files[fd];
+    if (!f->can_write) return VFS_EBADF;
     int64_t n = ext2_write(s_root_fs, f->inode, f->offset, buf, size);
     if (n > 0) f->offset += (uint64_t)n;
     return n;
@@ -448,36 +476,62 @@ int64_t vfs_write(int fd, const void *buf, uint32_t size)
 int vfs_open_ex(const char *path, int flags)
 {
     VFS_LOCK();
-    if (!s_root_fs) return -1;
+    if (!s_root_fs) return VFS_ENOENT;
+
+    int  acc       = flags & VFS_O_ACCMODE;
+    if (acc == VFS_O_ACCMODE) return VFS_EINVAL;   /* 3 is not an access mode */
+    bool want_write = (acc == VFS_O_WRONLY || acc == VFS_O_RDWR);
+    bool want_read  = (acc != VFS_O_WRONLY);
+
     char abuf[512];
     path = vfs_resolve(path, abuf, sizeof(abuf));
 
-    if (!may_traverse(path)) return -1;
+    if (!may_traverse(path)) return VFS_EACCES;
 
     uint32_t ino = 0;
     bool found = ext2_lookup(s_root_fs, path, &ino);
 
     if (!found) {
-        if (!(flags & 0x40)) return -1; /* O_CREAT not set */
-        if (!may_mutate_at(path)) return -1;
+        if (!(flags & VFS_O_CREAT)) return VFS_ENOENT;
+        if (!may_mutate_at(path)) return VFS_EACCES;
         struct process *cp = sched_current_process();
         uint32_t cuid = cp ? cp->cred.euid : 0;
         uint32_t cgid = cp ? cp->cred.egid : 0;
         ino = ext2_create(s_root_fs, path, cuid, cgid);
-        if (!ino) return -1;
-    } else if (flags & 0x200) { /* O_TRUNC */
-        ext2_truncate(s_root_fs, ino);
+        if (!ino) return VFS_ENOENT;
+    } else {
+        /* A directory is not a byte stream.  Opening one for writing let
+           `cp file /bin` truncate /bin and write file data over its entries;
+           reading one handed out raw on-disk directory records.  Directories
+           are listed through vfs_listdir. */
+        if (ext2_inode_is_dir(s_root_fs, ino)) return VFS_EISDIR;
+
+        /* Decide access here, under the lock and against the inode actually
+           being opened.  sys_open also checks, but by path and before this
+           call, so the file could be swapped in between -- and it tests only
+           the access mode, which let O_RDONLY|O_TRUNC empty any file the
+           caller could merely read.  Truncation is a write. */
+        uint8_t need = 0;
+        if (want_read)                            need |= ACC_R;
+        if (want_write || (flags & VFS_O_TRUNC))  need |= ACC_W;
+        if (!inode_permits(ino, need)) return VFS_EACCES;
+
+        if (flags & VFS_O_TRUNC)
+            ext2_truncate(s_root_fs, ino);
     }
 
     for (int i = 0; i < VFS_MAX_OPEN; ++i) {
         if (!s_files[i].in_use) {
-            s_files[i].in_use = true;
-            s_files[i].inode  = ino;
-            s_files[i].offset = (flags & 0x400) ? ext2_file_size(s_root_fs, ino) : 0;
+            s_files[i].in_use    = true;
+            s_files[i].can_read  = want_read;
+            s_files[i].can_write = want_write;
+            s_files[i].inode     = ino;
+            s_files[i].offset    = (flags & VFS_O_APPEND)
+                                       ? ext2_file_size(s_root_fs, ino) : 0;
             return i;
         }
     }
-    return -1;
+    return VFS_ENFILE;
 }
 
 int vfs_creat(const char *path)

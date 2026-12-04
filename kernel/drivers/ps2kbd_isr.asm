@@ -6,6 +6,7 @@ extern ps2kbd_handler
 
 global ps2kbd_isr
 ps2kbd_isr:
+    cld                     ; C ABI: DF clear (iretq restores the interrupted RFLAGS)
     push    rax
     push    rcx
     push    rdx

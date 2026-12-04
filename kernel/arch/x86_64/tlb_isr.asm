@@ -9,6 +9,7 @@ extern tlb_shootdown_handler
 ; The handler sends the EOI itself.
 global tlb_shootdown_isr
 tlb_shootdown_isr:
+    cld                     ; C ABI: DF clear (iretq restores the interrupted RFLAGS)
     push    rax
     push    rcx
     push    rdx
