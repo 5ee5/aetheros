@@ -88,6 +88,16 @@ void x86_64_exception_dispatch(struct x86_64_interrupt_frame *frame)
 {
 	int user_mode = (frame->cs & 3U) == 3U;
 
+	/* A fault from user mode runs process teardown below, which takes kernel
+	   locks, so it crosses the same boundary a syscall does: from here on a kill
+	   from another CPU is deferred, and a thread that was already killed while
+	   it was in user mode stops here rather than tearing down a process the
+	   killer is tearing down too (see sched_enter_kernel).  The thread never
+	   returns to user mode from this path, so there is no matching leave. */
+	if (user_mode) {
+		(void)sched_enter_kernel();
+	}
+
 	/* Kernel-mode fault inside a user-copy routine (copy_to/from_user): recover
 	   via the exception table and return an error instead of panicking. Covers
 	   #PF (14, unmapped page) and #GP (13, non-canonical user pointer). */

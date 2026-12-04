@@ -196,8 +196,12 @@ static int64_t sys_write(uint64_t fd, uint64_t buf_virt, uint64_t count)
                 int n = pipe_write(idx, kbuf + w, (uint32_t)(chunk - w));
                 if (n < 0) break;          /* reader gone */
                 w += (uint32_t)n;
-                if (w < chunk)
+                if (w < chunk) {
+                    /* A deferred kill takes effect at syscall return; don't
+                       wait here for a reader that may never drain the pipe. */
+                    if (sched_kill_pending()) break;
                     SCHED_YIELD(); /* yield if full */
+                }
             }
             wrote = w;
             break;
@@ -320,6 +324,12 @@ static int64_t sys_read_stdin(void *buf, uint32_t count)
         console_fill();
         char c = input_getchar();
         if (!c) {
+            /* This loop never blocks, only yields, so a thread killed while
+               waiting for a keystroke has to notice the deferred kill itself. */
+            if (sched_kill_pending()) {
+                if (self) self->in_console_read = false;
+                return -4;   /* -EINTR; never seen, the thread exits on return */
+            }
             SCHED_YIELD();  /* yield, stay READY */
             continue;
         }
@@ -366,8 +376,10 @@ static int64_t sys_read(uint64_t fd, uint64_t buf_virt, uint64_t count)
     if (type == FD_PIPE_READ) {
         int pidx = fd_id(fds, (int)fd);
         int n;
-        while ((n = pipe_read(pidx, kbuf, chunk)) == -2)
+        while ((n = pipe_read(pidx, kbuf, chunk)) == -2) {
+            if (sched_kill_pending()) return -4;   /* -EINTR, see sys_read_stdin */
             SCHED_YIELD();
+        }
         if (n < 0) return -1;
         if (n == 0) return 0;
         if (!copy_to_user((void *)(uintptr_t)buf_virt, kbuf, (uint64_t)n)) return -14;
@@ -526,6 +538,14 @@ static int64_t sys_waitpid(uint64_t pid, uint64_t status_virt, uint64_t options)
         /* Block until the target exits, but wake often enough that the Ctrl+C
            check above actually gets to run while the child is alive. */
         process_wait_timeout(target, CTRLC_POLL_MS);
+        /* We were killed while waiting.  The kill is deferred to our own syscall
+           return, so get there: the child is not ours to reap any more (it is
+           orphaned when we exit), and `exited` may never become true. */
+        if (sched_kill_pending()) {
+            caller->in_waitpid = false;
+            process_put(target);
+            return -4;   /* -EINTR */
+        }
     }
     caller->in_waitpid = false;
     if (status_virt) {
@@ -1145,11 +1165,16 @@ static int64_t syscall_do(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
 int64_t syscall_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                          uint64_t a3, uint64_t a4)
 {
+    /* From here until sched_leave_kernel below, a kill aimed at this thread is
+       deferred instead of taking effect on the spot.  If the thread was already
+       killed while it was in user mode, this call does not return. */
+    struct thread *t = sched_enter_kernel();
+
     int64_t ret = syscall_do(nr, a0, a1, a2, a3, a4);
 
-    /* A kill that arrived while this thread held a kernel lock was deferred to
-       here (see sched_kill).  Killing it on the spot would have left the lock
-       held forever — wedging the filesystem for every process — and releasing the
+    /* A kill that arrived while this thread was inside the kernel was deferred to
+       here (see sched_kill).  Killing it on the spot could have left a lock held
+       forever — wedging the filesystem for every process — and releasing the
        lock on its behalf would be worse, publishing whatever half-finished state
        the operation was in.  Letting the syscall run to completion means every
        lock is released and the data structures are consistent.
@@ -1158,8 +1183,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
        process_mark_exited precisely when sched_kill defers, so that nothing can
        free the struct while this thread is still running with a pointer to it.
        That is why the teardown below has to be complete. */
-    struct thread *t = sched_current();
-    if (t && t->kill_pending) {
+    if (sched_leave_kernel(t)) {
         /* process_kill left the process untouched so that nothing could free it
            while we were still running, so do the whole teardown here: fds,
            children, exit status.  130 = 128 + SIGINT, matching process_kill. */

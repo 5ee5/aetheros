@@ -176,7 +176,20 @@ void sched_add(struct thread *t)
 
 struct thread *sched_current(void)
 {
-	return cpu_current[current_cpu_id()];
+	/* Interrupts must be off across the two steps.  Reading the LAPIC ID and
+	   then indexing cpu_current[] with it is not atomic: a timer tick between
+	   them can move this thread to another CPU, and the load then returns
+	   whichever thread now runs on the CPU we left.  Callers acted on that
+	   stranger as if it were themselves — sys_exit skipped its own teardown,
+	   marked the other thread DEAD and then sat in its final hlt loop still
+	   RUNNING, so the parent's waitpid never returned.  The answer itself does
+	   not go stale once we have it: a thread stays the same thread wherever it
+	   runs next. */
+	uint64_t f;
+	__asm__ volatile("pushfq; pop %0; cli" : "=r"(f) : : "memory");
+	struct thread *t = cpu_current[current_cpu_id()];
+	__asm__ volatile("push %0; popfq" : : "r"(f) : "memory", "cc");
+	return t;
 }
 
 struct process *sched_current_process(void)
@@ -237,10 +250,28 @@ bool sched_kill(struct thread *t)
 	   publishing whatever half-finished state the operation was in.  Instead flag
 	   it: the syscall runs to completion, releases everything, and the thread dies
 	   on the way out (see syscall_dispatch). */
-	if (t->locks_held > 0) {
+	/* The same goes for a user thread that is anywhere inside the kernel, whether
+	   or not it holds a mutex at this instant.  locks_held is a snapshot: a
+	   thread running a syscall on another CPU keeps executing after we mark it
+	   DEAD, until its next timer tick, and in that window it can take vfs_lock
+	   (or be between `m->locked = true` and `locks_held++` in mutex_lock) and
+	   then be reaped holding it.  The same thread preempted mid-syscall is READY
+	   and may hold a plain spinlock, which locks_held does not count at all.
+	   in_kernel is set and cleared under rq_lock (sched_enter_kernel /
+	   sched_leave_kernel), so the test here cannot race the thread crossing the
+	   boundary. */
+	if (t->locks_held > 0 || t->in_kernel) {
 		t->kill_pending = true;
+		/* If it is asleep, or on its way into sched_sleep_ms, expire the sleep
+		   so it gets back to the kernel exit promptly instead of serving out
+		   the full duration.  The sleeper loop does the wake on the next tick,
+		   once the thread is off its CPU.  A thread blocked on a mutex is not
+		   on the sleep list and simply waits for the unlock. */
+		if (t->state == THREAD_BLOCKED) {
+			t->sleep_deadline = 0;
+		}
 		spinlock_release_irqrestore(&rq_lock, f);
-		serial_write("sched: kill deferred to syscall return (holds a lock)\n");
+		serial_write("sched: kill deferred to syscall return\n");
 		return false;
 	}
 	bool was_sleeping = sleep_unlink_locked(t);
@@ -263,6 +294,50 @@ bool sched_kill(struct thread *t)
 	}
 	spinlock_release_irqrestore(&rq_lock, f);
 	return true;
+}
+
+struct thread *sched_enter_kernel(void)
+{
+	uint64_t f = spinlock_acquire_irqsave(&rq_lock);
+	/* Looked up with interrupts off, so the thread cannot migrate between
+	   reading the CPU id and indexing with it. */
+	struct thread *t = cpu_current[current_cpu_id()];
+	if (t->state == THREAD_DEAD) {
+		/* Killed while in user mode on this CPU, and it got here before the
+		   next timer tick could reap it.  Its process has been or is being
+		   torn down by the killer, so it must not run a single kernel path.
+		   Leave interrupts off and yield: schedule() sees DEAD, queues the
+		   thread for the reaper and never resumes it. */
+		spinlock_release(&rq_lock);
+		for (;;) {
+			SCHED_YIELD();
+		}
+	}
+	t->in_kernel = true;
+	spinlock_release_irqrestore(&rq_lock, f);
+	return t;
+}
+
+bool sched_leave_kernel(struct thread *t)
+{
+	uint64_t f = spinlock_acquire_irqsave(&rq_lock);
+	/* Test-and-clear under the lock sched_kill decides under: a kill either
+	   sees in_kernel and is noticed here, or arrives after the clear and takes
+	   the thread in user mode.  It cannot fall between the two and be lost. */
+	bool killed = t->kill_pending;
+	if (!killed) {
+		t->in_kernel = false;
+	}
+	spinlock_release_irqrestore(&rq_lock, f);
+	return killed;
+}
+
+bool sched_kill_pending(void)
+{
+	/* Unlocked read: the flag is only ever set, and a caller that misses a kill
+	   landing this instant sees it on its next pass or at the kernel exit. */
+	struct thread *t = sched_current();
+	return t != NULL && t->kill_pending;
 }
 
 /* Shared body of both scheduler entry points.  from_timer distinguishes a real
@@ -467,6 +542,15 @@ void sched_sleep_ms(uint64_t ms)
 	   back to READY, and the corpse resumed and ran the code after its sleep.
 	   Don't sleep a dead thread: return and let it die at the next reschedule. */
 	if (t->state == THREAD_DEAD) {
+		spinlock_release_irqrestore(&rq_lock, f);
+		SCHED_YIELD();
+		return;
+	}
+	/* A thread with a deferred kill is on its way out and must not park here:
+	   sched_kill expires a sleep already in progress, and this is the other half,
+	   for a kill that landed just before the thread got to this point.  Checked
+	   under rq_lock, so one of the two always catches it. */
+	if (t->kill_pending) {
 		spinlock_release_irqrestore(&rq_lock, f);
 		SCHED_YIELD();
 		return;

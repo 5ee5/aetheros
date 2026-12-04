@@ -340,11 +340,12 @@ void process_kill(struct process *proc)
         for (;;) __asm__ volatile("hlt");   /* not reached */
     }
 
-    /* If the victim is inside the kernel holding a lock, sched_kill only flags it
-       and it dies at its next syscall return.  Leave the process completely alone
-       in that case: publishing the exit status here would let the parent's waitpid
-       reap and free this struct while the thread is still running with a pointer
-       to it.  The thread performs the whole teardown itself when it unwinds. */
+    /* If the victim is inside the kernel (in a syscall, or holding a lock),
+       sched_kill only flags it and it dies at its next syscall return.  Leave the
+       process completely alone in that case: publishing the exit status here
+       would let the parent's waitpid reap and free this struct while the thread
+       is still running with a pointer to it.  The thread performs the whole
+       teardown itself when it unwinds. */
     if (proc->thread && !sched_kill(proc->thread)) return;
 
     process_close_all_fds(proc);

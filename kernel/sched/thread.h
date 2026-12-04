@@ -48,6 +48,15 @@ struct thread {
 	/* Set when such a kill was deferred; the thread dies at the next syscall
 	   return, by which point it holds nothing. */
 	bool           kill_pending;
+	/* True while a user thread is executing kernel code on its own behalf: from
+	   syscall or user-fault entry (sched_enter_kernel) until the return to user
+	   mode (sched_leave_kernel).  sched_kill never terminates such a thread
+	   outright — it may hold, or be one instruction away from taking, a lock that
+	   locks_held cannot see yet — and defers the kill to the kernel exit instead.
+	   Read and written only under rq_lock, which is what makes "is it in the
+	   kernel?" and "mark it dead" one atomic decision.  Always false for kernel
+	   threads. */
+	bool           in_kernel;
 	/* x87/SSE state, saved and restored by the context switch.  Before this
 	   existed the switch saved 15 GP registers and nothing else, so two user
 	   processes sharing a CPU silently corrupted each other's XMM registers --

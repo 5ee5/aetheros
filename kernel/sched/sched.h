@@ -24,10 +24,31 @@ bool sched_wake(struct thread *t);
    THREAD_DEAD is terminal — the thread never executes again.
 
    Returns true if the thread is dead on return.  Returns false when the kill had
-   to be deferred because the thread holds a kernel lock: it keeps running until
-   the current syscall returns and then terminates itself, so the caller must not
-   tear down anything the thread is still using. */
+   to be deferred because the thread holds a kernel lock or is a user thread
+   currently inside the kernel: it keeps running until the current syscall
+   returns and then terminates itself, so the caller must not tear down anything
+   the thread is still using. */
 bool sched_kill(struct thread *t);
+
+/* Kernel-boundary gate for user threads, which is what makes sched_kill safe
+   against a victim running on another CPU.
+
+   sched_enter_kernel is called on syscall entry and on a fault taken in user
+   mode.  It marks the calling thread as inside the kernel and returns it; from
+   then on a kill is deferred rather than immediate.  If the thread was already
+   killed while it was in user mode it does not return: the thread stops here,
+   before it can touch any kernel state, and is reaped.
+
+   sched_leave_kernel is called just before returning to user mode.  It returns
+   true if a kill was deferred while the thread was inside; the caller must then
+   exit the process instead of returning to user code. */
+struct thread *sched_enter_kernel(void);
+bool sched_leave_kernel(struct thread *t);
+
+/* True if a kill of the calling thread has been deferred.  An in-kernel loop that
+   can wait indefinitely (a pipe, the console, a child) must check this and bail
+   out, or the thread never reaches the kernel exit where the kill takes effect. */
+bool sched_kill_pending(void);
 
 /* Vector for a voluntary reschedule, distinct from the APIC timer's 0x20 (and the
    PS/2 keyboard's 0x21).  The handler behind it neither advances the tick count nor
