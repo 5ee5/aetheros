@@ -69,6 +69,25 @@ pub fn all() -> Vec<Scenario> {
                 Expect(r"cr2=0xffff9000[0-9a-f]{8} \(write to non-present page\)", 1),
             ],
         ),
+        // Stage 4: IOAPIC-routed PS/2 (IRQ1) and serial (IRQ4) input.
+        Scenario {
+            steps: vec![
+                Expect(r"^acpi: rev \d+, 4 cpus, 1 ioapic", 30),
+                Expect(r"^lapic: timer \d+ MHz bus", 5),
+                Expect(r"^echo: ready$", 10),
+                Monitor("sendkey p"),
+                Monitor("sendkey s"),
+                Monitor("sendkey 2"),
+                Monitor("sendkey shift-k"),
+                Monitor("sendkey ctrl-c"),
+                Monitor("sendkey ret"),
+                Expect(r"^echo: ps2K\x03$", 10),
+                Send("serial"),
+                Expect(r"^echo: serial$", 10),
+                Send("exit"),
+            ],
+            ..Scenario::new("input", "test echo")
+        },
         // In-kernel unit tests.
         Scenario {
             steps: vec![Expect(r"^ktest: \d+ run, 0 failed$", 60)],

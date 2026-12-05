@@ -2,6 +2,7 @@
 //! to the framebuffer text console, plus the `log` backend.
 pub mod fb;
 pub mod font8x16;
+pub mod input;
 pub mod logger;
 pub mod serial;
 

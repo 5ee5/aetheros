@@ -87,6 +87,7 @@ fn run(args: &[String]) -> Result<()> {
         net: args.iter().any(|a| a == "--net"),
         usb_keyboard: bus == DiskBus::Usb,
         headless: args.iter().any(|a| a == "--headless"),
+        monitor: None,
         extra: Vec::new(),
     };
     let status = machine.command()?.status()?;

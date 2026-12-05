@@ -76,6 +76,30 @@ pub fn init() {
     COM1.lock().init();
 }
 
+/// Switches COM1 input to interrupts (ISA IRQ4): received bytes go to the
+/// console input ring.
+pub fn enable_rx_interrupt() {
+    use crate::arch::x86_64::{ioapic, irq, lapic, vectors};
+    irq::register(vectors::SERIAL, |_| {
+        let mut port = COM1.lock();
+        let mut buf = [0u8; 16];
+        let mut n = 0;
+        while let Some(b) = port.try_read() {
+            buf[n] = b;
+            n += 1;
+            if n == buf.len() {
+                super::input::push(&buf);
+                n = 0;
+            }
+        }
+        drop(port);
+        super::input::push(&buf[..n]);
+    });
+    ioapic::route_isa(4, vectors::SERIAL, lapic::id());
+    // SAFETY: IER bit 0 = "received data available" interrupt.
+    unsafe { outb(COM1_BASE + 1, 0x01) };
+}
+
 /// Lock-free writer for the panic path: if the panicking CPU (or a dead one)
 /// holds the lock we must still get the message out.
 pub struct PanicWriter;

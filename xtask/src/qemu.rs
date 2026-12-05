@@ -21,6 +21,8 @@ pub struct Machine<'a> {
     pub usb_keyboard: bool,
     /// Headless with serial on stdio (tests) vs. a window (interactive).
     pub headless: bool,
+    /// QEMU monitor on this unix socket (headless only).
+    pub monitor: Option<PathBuf>,
     /// Extra raw QEMU arguments.
     pub extra: Vec<String>,
 }
@@ -75,7 +77,13 @@ impl Machine<'_> {
             c.args(["-nic", "none"]);
         }
         if self.headless {
-            c.args(["-display", "none", "-serial", "stdio", "-monitor", "none"]);
+            c.args(["-display", "none", "-serial", "stdio"]);
+            match &self.monitor {
+                Some(sock) => {
+                    c.arg("-monitor").arg(format!("unix:{},server,nowait", sock.display()))
+                }
+                None => c.args(["-monitor", "none"]),
+            };
         } else {
             c.args(["-serial", "stdio"]);
         }

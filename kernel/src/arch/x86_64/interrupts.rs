@@ -125,9 +125,7 @@ extern "sysv64" fn trap_dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
     let f = unsafe { &mut *frame };
     match f.vector {
         0..=31 => super::exceptions::handle(f),
-        v => {
-            log::warn!("unhandled interrupt vector {v}");
-        }
+        v => super::irq::dispatch(v as u8, f),
     }
     frame
 }

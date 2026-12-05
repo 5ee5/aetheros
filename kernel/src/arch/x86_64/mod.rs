@@ -4,10 +4,15 @@ pub mod exceptions;
 pub mod gdt;
 pub mod idt;
 pub mod interrupts;
+pub mod ioapic;
+pub mod irq;
+pub mod lapic;
 pub mod port;
 pub mod qemu;
 pub mod regs;
+pub mod time;
 pub mod tlb;
+pub mod vectors;
 
 use core::cell::UnsafeCell;
 

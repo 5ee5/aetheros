@@ -26,6 +26,8 @@ pub enum Step {
     Send(&'static str),
     /// Send raw bytes (e.g. "\x03" for Ctrl+C).
     SendRaw(&'static str),
+    /// Run a QEMU monitor command (e.g. `sendkey a` for PS/2 input).
+    Monitor(&'static str),
 }
 
 pub struct Scenario {
@@ -109,9 +111,24 @@ impl Console {
     }
 }
 
+/// Sends one command to the QEMU human monitor.
+fn monitor_command(sock: &Path, cmd: &str) -> Result<()> {
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(sock).context("connecting to the QEMU monitor")?;
+    stream.set_read_timeout(Some(Duration::from_millis(300)))?;
+    let mut banner = [0u8; 1024];
+    let _ = stream.read(&mut banner);
+    stream.write_all(format!("{cmd}\n").as_bytes())?;
+    let _ = stream.read(&mut banner);
+    Ok(())
+}
+
 /// Runs one scenario against a prepared disk image. `log_path` receives the
 /// raw serial output.
 pub fn run(s: &Scenario, image: &Path, log_path: &Path, kernel_elf: &Path) -> Result<()> {
+    let monitor_path = log_path.with_extension("mon");
+    let wants_monitor = s.steps.iter().any(|st| matches!(st, Step::Monitor(_)));
+    let _ = std::fs::remove_file(&monitor_path);
     let machine = Machine {
         image,
         bus: s.bus,
@@ -120,6 +137,7 @@ pub fn run(s: &Scenario, image: &Path, log_path: &Path, kernel_elf: &Path) -> Re
         net: s.net,
         usb_keyboard: s.usb_keyboard,
         headless: true,
+        monitor: wants_monitor.then(|| monitor_path.clone()),
         extra: Vec::new(),
     };
     let mut child = machine
@@ -155,6 +173,7 @@ pub fn run(s: &Scenario, image: &Path, log_path: &Path, kernel_elf: &Path) -> Re
                     stdin.write_all(bytes.as_bytes())?;
                     stdin.flush()?;
                 }
+                Step::Monitor(cmd) => monitor_command(&monitor_path, cmd)?,
             }
         }
         match s.exit {

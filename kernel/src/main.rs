@@ -6,10 +6,12 @@
 
 extern crate alloc;
 
+mod acpi;
 mod arch;
 mod boot;
 mod console;
 mod crashtest;
+mod drivers;
 mod ktest;
 mod mem;
 mod panic;
@@ -70,6 +72,14 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
         None => info!("fb: none"),
     }
 
+    acpi::init(bi.rsdp);
+    arch::x86_64::lapic::init_bsp(acpi::madt().lapic_address);
+    arch::x86_64::lapic::calibrate_and_start_timer();
+    arch::x86_64::ioapic::init();
+    drivers::ps2kbd::init();
+    console::serial::enable_rx_interrupt();
+    arch::x86_64::cpu::enable_interrupts();
+
     info!("kernel: initialization complete");
 
     if let Some(which) = boot::cmdline_value("crash") {
@@ -78,10 +88,38 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     if boot::cmdline_flag("ktest") {
         ktest::run_all();
     }
+    if boot::cmdline_flag("echo") {
+        echo_console();
+    }
     if boot::cmdline_flag("test") {
         qemu::exit(qemu::ExitCode::Success);
     }
-    arch::x86_64::cpu::halt_forever()
+    loop {
+        // SAFETY: wait for the next interrupt (IF is set).
+        unsafe { core::arch::asm!("hlt") };
+    }
+}
+
+/// Interrupt-driven line echo used by the input smoke test: proves PS/2 and
+/// serial input reach the console ring. `exit` ends the test run.
+fn echo_console() {
+    use alloc::string::String;
+    info!("echo: ready");
+    let mut line = String::new();
+    loop {
+        match console::input::pop() {
+            Some(b'\r' | b'\n') => {
+                info!("echo: {line}");
+                if line == "exit" {
+                    return;
+                }
+                line.clear();
+            }
+            Some(b) => line.push(b as char),
+            // SAFETY: wait for the next interrupt (IF is set).
+            None => unsafe { core::arch::asm!("hlt") },
+        }
+    }
 }
 
 fn print_boot_summary() {
