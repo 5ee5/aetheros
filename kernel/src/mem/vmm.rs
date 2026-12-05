@@ -199,6 +199,12 @@ impl AddressSpace {
 
 /// The kernel address space (the loader's PML4, adopted and extended).
 static KERNEL: IrqSpinLock<Option<AddressSpace>> = IrqSpinLock::new(None);
+static KERNEL_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Physical address of the kernel PML4 (CR3 for kernel threads).
+pub fn kernel_root() -> u64 {
+    KERNEL_ROOT.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 /// Runs `f` with the kernel address space locked.
 pub fn with_kernel<R>(f: impl FnOnce(&mut AddressSpace) -> R) -> R {
@@ -227,6 +233,7 @@ pub fn init() {
     }
     // SAFETY: same root; reload to flush the old translations.
     unsafe { space.activate() };
+    KERNEL_ROOT.store(root.addr().as_u64(), core::sync::atomic::Ordering::Relaxed);
     *KERNEL.lock() = Some(space);
     log::info!("vmm: kernel PML4 {:#x}, kernel half pre-allocated, direct map NX", root.addr());
 }

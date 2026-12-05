@@ -19,7 +19,7 @@ use core::sync::atomic::Ordering;
 use super::thread::{State, Thread};
 use crate::arch::x86_64::interrupts::TrapFrame;
 use crate::arch::x86_64::percpu::{self, CpuSched};
-use crate::arch::x86_64::{time, vectors};
+use crate::arch::x86_64::{regs, time, vectors};
 use crate::sync::{IrqSpinLock, IrqSpinLockGuard};
 
 /// Timer ticks (ms) a thread may run before being preempted.
@@ -194,6 +194,7 @@ fn schedule(rq: &mut RunQueue, s: &mut CpuSched, frame: *mut TrapFrame) -> *mut 
         return frame;
     }
     next.on_cpu.store(true, Ordering::Release);
+    switch_context(&cur, &next);
     let cpu = percpu::this();
     cpu.switches.fetch_add(1, Ordering::Relaxed);
     if let Some(top) = next.kernel_stack_top() {
@@ -205,6 +206,27 @@ fn schedule(rq: &mut RunQueue, s: &mut CpuSched, frame: *mut TrapFrame) -> *mut 
     s.prev = Some(cur);
     s.current = Some(next);
     rsp as *mut TrapFrame
+}
+
+/// Swaps FPU state between user threads and loads the next address space.
+fn switch_context(cur: &Thread, next: &Thread) {
+    if let Some(fpu) = &cur.fpu {
+        // SAFETY: `cur` is still on this CPU (IF=0); nobody else touches it.
+        unsafe { (*fpu.get()).save() };
+    }
+    if let Some(fpu) = &next.fpu {
+        // SAFETY: `next` is now claimed by this CPU (`on_cpu` set).
+        unsafe { (*fpu.get()).restore() };
+    }
+    let mut cr3 = next.cr3.load(Ordering::Acquire);
+    if cr3 == 0 {
+        cr3 = crate::mem::vmm::kernel_root();
+    }
+    if regs::cr3() != cr3 {
+        // SAFETY: every address space shares the kernel half, so the code
+        // and stacks in use stay mapped.
+        unsafe { regs::write_cr3(cr3) };
+    }
 }
 
 /// Called by `isr_common` right after switching stacks: the previous

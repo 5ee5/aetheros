@@ -42,6 +42,11 @@ pub fn clippy() -> Result<()> {
 }
 
 pub fn build_all() -> Result<BootFiles> {
+    // The kernel embeds a few user programs, so build those first.
+    match crate::userland::build() {
+        Ok(_) => {}
+        Err(e) => eprintln!("xtask: warning: no userland ({e:#}); user programs will be missing"),
+    }
     cargo_build("bootloader", "x86_64-unknown-uefi")?;
     cargo_build("kernel", "x86_64-unknown-none")?;
     let t = root().join("target");

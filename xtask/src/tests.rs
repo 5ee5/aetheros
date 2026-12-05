@@ -94,6 +94,27 @@ pub fn all() -> Vec<Scenario> {
             steps: vec![Expect(r"^ktest: \d+ run, 0 failed$", 60)],
             ..Scenario::new("ktest", "ktest")
         },
+        // Stage 7: the reference `hello` and our ABI checks in ring 3.
+        Scenario {
+            steps: vec![
+                Expect(r"^cpu: syscall/sysret ready", 10),
+                Expect(r"^Hello from userspace!$", 20),
+                Expect(r"^init: `hello` exited with status 0$", 10),
+                Expect(r"^usertest: argc=3 \[usertest\] \[two words\] \[x\]$", 10),
+                Expect(r"^usertest: ok$", 10),
+                Expect(r"^init: `usertest two words x` exited with status 7$", 10),
+                Expect(r"user fault: page fault .*cr2=0x0 .*\(usertest\); killed", 10),
+                Expect(r"^init: `usertest fault` exited with status 130$", 10),
+                Expect(r"user fault: page fault .*cr2=0xffffffff80000000 .*; killed", 10),
+                Expect(r"^init: `usertest kernel-read` exited with status 130$", 10),
+                Expect(r"user fault: general protection fault .*; killed", 10),
+                Expect(r"^init: `usertest privileged` exited with status 130$", 10),
+                Expect(r"^usertest: spinning$", 10),
+                Expect(r"^init: `usertest spin` killed, status 130$", 10),
+                Expect(r"^init: 16 processes, no frames leaked$", 20),
+            ],
+            ..Scenario::new("userspace", "userspace test")
+        },
         // Same tests on a uniprocessor and on a wider machine.
         Scenario {
             smp: 1,

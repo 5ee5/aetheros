@@ -2,6 +2,7 @@
 //! bytes here and console reads drain it. Ctrl+C handling hooks in here
 //! once processes exist.
 
+use crate::sched::{Interrupted, WaitQueue};
 use crate::sync::IrqSpinLock;
 
 const SIZE: usize = 256;
@@ -13,6 +14,8 @@ struct Ring {
 }
 
 static RING: IrqSpinLock<Ring> = IrqSpinLock::new(Ring { buf: [0; SIZE], head: 0, len: 0 });
+/// Threads blocked in [`wait_byte`].
+static READERS: WaitQueue = WaitQueue::new();
 
 /// Appends bytes as one unit (escape sequences stay contiguous). Drops
 /// input when full.
@@ -25,6 +28,19 @@ pub fn push(bytes: &[u8]) {
         let tail = (r.head + r.len) % SIZE;
         r.buf[tail] = b;
         r.len += 1;
+    }
+    drop(r);
+    READERS.wake_all();
+}
+
+/// Takes the next byte, sleeping until one arrives. `Err` if the calling
+/// thread is killed meanwhile.
+pub fn wait_byte() -> Result<u8, Interrupted> {
+    loop {
+        if let Some(b) = pop() {
+            return Ok(b);
+        }
+        READERS.wait_until_interruptible(|| peek().is_some())?;
     }
 }
 

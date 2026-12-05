@@ -151,3 +151,9 @@ pub fn write_fmt(args: fmt::Arguments) {
         let _ = console.write_fmt(args);
     }
 }
+
+pub fn write_bytes(bytes: &[u8]) {
+    if let Some(console) = CONSOLE.lock().as_mut() {
+        bytes.iter().for_each(|&b| console.put(b));
+    }
+}

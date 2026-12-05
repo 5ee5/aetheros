@@ -1,6 +1,7 @@
 //! x86_64 architecture support.
 pub mod cpu;
 pub mod exceptions;
+pub mod fpu;
 pub mod gdt;
 pub mod idt;
 pub mod interrupts;
@@ -12,6 +13,7 @@ pub mod port;
 pub mod qemu;
 pub mod regs;
 pub mod smp;
+pub mod syscall;
 pub mod time;
 pub mod tlb;
 pub mod vectors;
@@ -103,4 +105,14 @@ pub fn init_bsp() {
 /// Guard pages that live in the kernel image (BSP stacks).
 pub fn bsp_guard_pages() -> [VirtAddr; 1] {
     BSP_TABLES.guard_pages()
+}
+
+/// Per-CPU user-mode support: SMEP/SMAP, SSE state, SYSCALL MSRs.
+pub fn init_user_support() {
+    let (smep, smap) = cpu::enable_features();
+    crate::mem::uaccess::SMAP.store(smap, core::sync::atomic::Ordering::Relaxed);
+    syscall::init_cpu();
+    if percpu::this().index == 0 {
+        log::info!("cpu: syscall/sysret ready, smep {smep}, smap {smap}");
+    }
 }

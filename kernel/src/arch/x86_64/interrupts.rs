@@ -126,11 +126,18 @@ extern "sysv64" fn trap_dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
     // SAFETY: `frame` points at the frame `isr_common` just built on this
     // CPU's current stack; nothing else aliases it during dispatch.
     let f = unsafe { &mut *frame };
-    match f.vector {
+    let out = match f.vector {
         0..=31 => {
             super::exceptions::handle(f);
             frame
         }
         v => super::irq::dispatch(v as u8, f),
+    };
+    // SAFETY: `out` is the frame we are about to resume (ours or the next
+    // thread's, at the top of its kernel stack), not aliased.
+    let o = unsafe { &mut *out };
+    if o.is_user() {
+        crate::proc::check_kill(o);
     }
+    out
 }

@@ -7,6 +7,7 @@ mod qemu;
 mod scenario;
 mod symbolize;
 mod tests;
+mod userland;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -24,6 +25,7 @@ commands:
   run [--cmdline S] [--nvme|--usb] [--smp N] [--headless] [--net]
                         build, make an image and boot it in QEMU
   test [NAME...]        run the serial smoke-test scenarios (all by default)
+  userland              build the reference C userland into target/user
   clippy                run clippy on every crate for its own target (warnings are errors)
 ";
 
@@ -50,6 +52,7 @@ fn real_main() -> Result<()> {
         "run" => run(rest),
         "test" => test(rest),
         "clippy" => build::clippy(),
+        "userland" => userland::build().map(|u| println!("{}", u.dir.display())),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");
             Ok(())

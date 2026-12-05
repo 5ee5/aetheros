@@ -51,6 +51,15 @@ pub fn handle(f: &mut TrapFrame) {
             // Trap: RIP already points past the int3; just resume.
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
         }
+        // A user-copy routine touched a bad user address: resume at its
+        // fixup, which reports EFAULT.
+        13 | 14
+            if !f.is_user()
+                && let Some(fixup) = crate::mem::uaccess::extable_lookup(f.rip) =>
+        {
+            f.rip = fixup;
+        }
+        _ if f.is_user() => crate::proc::user_fault(f, NAMES[f.vector as usize & 31], regs::cr2()),
         _ => fatal(f),
     }
 }

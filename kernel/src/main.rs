@@ -15,8 +15,11 @@ mod drivers;
 mod ktest;
 mod mem;
 mod panic;
+mod proc;
 mod sched;
 mod sync;
+mod syscall;
+mod user;
 
 use bootinfo::BootInfo;
 use core::arch::naked_asm;
@@ -79,6 +82,7 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     unsafe {
         arch::x86_64::percpu::install(0, arch::x86_64::lapic::id(), &arch::x86_64::BSP_TABLES)
     };
+    arch::x86_64::init_user_support();
     sched::init();
     arch::x86_64::lapic::calibrate_and_start_timer();
     arch::x86_64::ioapic::init();
@@ -96,6 +100,9 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     }
     if boot::cmdline_flag("ktest") {
         ktest::run_all();
+    }
+    if boot::cmdline_flag("userspace") {
+        user::smoke();
     }
     if boot::cmdline_flag("echo") {
         echo_console();

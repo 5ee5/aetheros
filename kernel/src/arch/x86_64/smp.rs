@@ -220,6 +220,7 @@ extern "sysv64" fn ap_entry(index: u64) -> ! {
     lapic::enable();
     // SAFETY: first per-CPU install on this AP, interrupts off.
     let cpu = unsafe { percpu::install(index as u32, lapic::id(), tables) };
+    super::init_user_support();
     crate::sched::init_cpu("ap-boot");
     tlb::join();
     lapic::start_timer();

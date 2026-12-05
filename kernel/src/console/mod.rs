@@ -17,6 +17,16 @@ pub fn print(args: fmt::Arguments) {
     fb::write_fmt(args);
 }
 
+/// Writes raw bytes (user output) to every console as one unit.
+pub fn write_bytes(bytes: &[u8]) {
+    let mut serial = serial::COM1.lock();
+    for &b in bytes {
+        serial.write_byte(b);
+    }
+    drop(serial);
+    fb::write_bytes(bytes);
+}
+
 #[macro_export]
 macro_rules! kprint {
     ($($arg:tt)*) => ($crate::console::print(format_args!($($arg)*)));

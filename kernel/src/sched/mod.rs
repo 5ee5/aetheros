@@ -42,6 +42,11 @@ pub fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Arc<Thread> {
     t
 }
 
+/// Makes a thread built elsewhere (a user thread) runnable.
+pub fn start(t: Arc<Thread>) {
+    scheduler::enqueue(t);
+}
+
 /// Ends the current thread.
 pub fn exit() -> ! {
     scheduler::exit_current(current())

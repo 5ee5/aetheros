@@ -17,7 +17,7 @@ See [PLAN.md](PLAN.md) for the stage plan, module layout, and how each C subsyst
 | 4 | ACPI/MADT, LAPIC/IOAPIC, APIC timer, PS/2 keyboard | ✅ |
 | 5 | Threads, preemptive scheduler, spinlocks, mutexes | ✅ |
 | 6 | SMP bring-up, per-CPU data, idle threads | ✅ |
-| 7 | Processes, ring 3, SYSCALL/SYSRET, user copies with fixups | ⏳ |
+| 7 | Processes, ring 3, SYSCALL/SYSRET, user copies with fixups | ✅ |
 | 8 | VFS + ext2 (AHCI, NVMe), reference shell boots | ⏳ |
 | 9 | Pipes, Ctrl+C, credentials, permissions, login | ⏳ |
 | 10 | e1000, ARP/DHCP/IPv4/ICMP/UDP/DNS/TCP, sockets, `wget` | ⏳ |
@@ -47,6 +47,7 @@ cargo xtask build      # loader (.efi) + kernel (ELF)
 cargo xtask disk       # target/xtask/aetheros.img: GPT with ESP (+ ext2 root, later)
 cargo xtask run        # boot in QEMU; serial on stdio  (--nvme, --usb, --smp N, --headless)
 cargo xtask test       # non-interactive smoke tests over serial
+cargo xtask userland   # build the reference C userland into target/user
 cargo xtask clippy     # lint every crate for its own target
 ```
 

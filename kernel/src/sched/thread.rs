@@ -5,10 +5,14 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
+use core::cell::UnsafeCell;
+
 use super::wait::WaitQueue;
-use crate::arch::x86_64::gdt::{KERNEL_CS, KERNEL_DS};
+use crate::arch::x86_64::fpu::FpuState;
+use crate::arch::x86_64::gdt::{KERNEL_CS, KERNEL_DS, USER_CS, USER_DS};
 use crate::arch::x86_64::interrupts::TrapFrame;
 use crate::mem::kstack::KernelStack;
+use crate::proc::Process;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -38,7 +42,18 @@ pub struct Thread {
     /// `None` for the boot thread, which runs on the static boot stack.
     pub(super) kstack: Option<KernelStack>,
     pub(super) exited: WaitQueue,
+    /// Owning process (user threads only).
+    pub process: Option<Arc<Process>>,
+    /// Address space root to load when this thread runs (0 = kernel).
+    pub(crate) cr3: AtomicU64,
+    /// x87/SSE state of a user thread; only touched by the scheduler on the
+    /// CPU switching this thread in or out (IF=0, `on_cpu` protocol).
+    pub(super) fpu: Option<UnsafeCell<FpuState>>,
 }
+
+// SAFETY: `fpu` is only accessed by the scheduler under the protocol above;
+// everything else is atomics or immutable.
+unsafe impl Sync for Thread {}
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -57,7 +72,43 @@ impl Thread {
             is_idle,
             kstack,
             exited: WaitQueue::new(),
+            process: None,
+            cr3: AtomicU64::new(0),
+            fpu: None,
         }
+    }
+
+    /// A ring-3 thread of `process` that starts at `rip` with stack `rsp`.
+    /// Not queued: the caller starts it once the process is set up.
+    pub fn new_user(
+        name: &str,
+        process: Arc<Process>,
+        cr3: u64,
+        rip: u64,
+        rsp: u64,
+    ) -> Option<Arc<Self>> {
+        let stack = KernelStack::new()?;
+        let frame_addr = stack.top().as_u64() - core::mem::size_of::<TrapFrame>() as u64;
+        let frame = TrapFrame {
+            rip,
+            cs: USER_CS as u64,
+            rflags: 0x202,
+            rsp,
+            ss: USER_DS as u64,
+            ..TrapFrame::default()
+        };
+        // SAFETY: the frame lies inside the freshly mapped stack.
+        unsafe { (frame_addr as *mut TrapFrame).write(frame) };
+        let mut t = Self::alloc(name, Some(stack), false);
+        t.saved_rsp.store(frame_addr, Ordering::Relaxed);
+        t.process = Some(process);
+        t.cr3.store(cr3, Ordering::Relaxed);
+        t.fpu = Some(UnsafeCell::new(FpuState::new()));
+        Some(Arc::new(t))
+    }
+
+    pub fn is_user(&self) -> bool {
+        self.fpu.is_some()
     }
 
     /// Wraps the code already running on this CPU (boot stack).
