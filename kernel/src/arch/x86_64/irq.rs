@@ -48,24 +48,22 @@ pub(super) fn dispatch(vector: u8, f: &mut TrapFrame) -> *mut TrapFrame {
     frame
 }
 
+/// Each CPU's timer runs at ~1 kHz (ticks are per CPU; summing them is
+/// not a clock, which was the reference's M18 bug).
 fn timer_ticks() {
-    use super::{cpu, time};
-    let was = cpu::interrupts_enabled();
-    cpu::enable_interrupts();
-    let t0 = TIMER_TICKS.load(Ordering::Relaxed);
-    let start = time::now_ms();
-    while time::now_ms() < start + 50 {
-        // SAFETY: wait for the next interrupt.
-        unsafe { core::arch::asm!("hlt") };
-    }
-    let n = TIMER_TICKS.load(Ordering::Relaxed) - t0;
-    if !was {
-        cpu::disable_interrupts();
-    }
-    // ~50 ticks at 1 kHz; generous bounds for TCG and loaded hosts.
-    crate::check!((15..=200).contains(&n));
-    if !(15..=200).contains(&n) {
-        crate::kprintln!("ktest:   {n} ticks in 50 ms");
+    use super::percpu;
+    let snapshot =
+        || percpu::all().map(|c| c.ticks.load(Ordering::Relaxed)).collect::<alloc::vec::Vec<_>>();
+    let before = snapshot();
+    crate::sched::sleep_ms(50).unwrap();
+    let after = snapshot();
+    for (a, b) in after.iter().zip(&before) {
+        let n = a - b;
+        // ~50 ticks; generous bounds for TCG and loaded hosts.
+        crate::check!((15..=200).contains(&n));
+        if !(15..=200).contains(&n) {
+            crate::kprintln!("ktest:   {n} ticks in 50 ms");
+        }
     }
 }
 crate::ktest!("timer", timer_ticks);

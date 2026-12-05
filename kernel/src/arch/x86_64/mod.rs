@@ -11,6 +11,7 @@ pub mod percpu;
 pub mod port;
 pub mod qemu;
 pub mod regs;
+pub mod smp;
 pub mod time;
 pub mod tlb;
 pub mod vectors;

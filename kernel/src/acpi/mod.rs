@@ -296,6 +296,9 @@ fn madt_sane() {
     crate::check!(!m.cpus.is_empty());
     crate::check!(!m.ioapics.is_empty());
     crate::check!(m.lapic_address != 0);
-    crate::check_eq!(m.cpus[0].apic_id, crate::arch::x86_64::lapic::id());
+    // Tests may run on any CPU: ours must be listed, and the BSP (CPU 0) first.
+    crate::check!(m.cpus.iter().any(|c| c.apic_id == crate::arch::x86_64::lapic::id()));
+    let bsp = crate::arch::x86_64::percpu::all().next().map(|c| c.lapic_id);
+    crate::check_eq!(Some(m.cpus[0].apic_id), bsp);
 }
 crate::ktest!("acpi", madt_sane);

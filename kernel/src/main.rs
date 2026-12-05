@@ -82,6 +82,9 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     sched::init();
     arch::x86_64::lapic::calibrate_and_start_timer();
     arch::x86_64::ioapic::init();
+    arch::x86_64::tlb::init();
+    let cpus = arch::x86_64::smp::start_aps();
+    info!("smp: {cpus} cpus online");
     drivers::ps2kbd::init();
     console::serial::enable_rx_interrupt();
     arch::x86_64::cpu::enable_interrupts();

@@ -24,6 +24,7 @@ pub fn all() -> Vec<Scenario> {
                 Expect(r"^pmm: \d+ MiB usable", 5),
                 Expect(r"^vmm: kernel PML4 0x[0-9a-f]+, kernel half pre-allocated", 5),
                 Expect(r"^fb: \d+x\d+$", 5),
+                Expect(r"^smp: 4 cpus online$", 10),
                 Expect(r"^kernel: initialization complete$", 10),
             ],
             ..Scenario::new("boot", "test")
@@ -92,6 +93,23 @@ pub fn all() -> Vec<Scenario> {
         Scenario {
             steps: vec![Expect(r"^ktest: \d+ run, 0 failed$", 60)],
             ..Scenario::new("ktest", "ktest")
+        },
+        // Same tests on a uniprocessor and on a wider machine.
+        Scenario {
+            smp: 1,
+            steps: vec![
+                Expect(r"^smp: 1 cpus online$", 30),
+                Expect(r"^ktest: \d+ run, 0 failed$", 60),
+            ],
+            ..Scenario::new("ktest-1cpu", "ktest")
+        },
+        Scenario {
+            smp: 8,
+            steps: vec![
+                Expect(r"^smp: 8 cpus online$", 30),
+                Expect(r"^ktest: \d+ run, 0 failed$", 60),
+            ],
+            ..Scenario::new("ktest-8cpu", "ktest")
         },
     ]
 }
