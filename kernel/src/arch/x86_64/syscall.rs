@@ -98,10 +98,16 @@ unsafe extern "C" {
 
 /// Programs this CPU's SYSCALL MSRs.
 pub fn init_cpu() {
-    // STAR[47:32] = kernel CS (SS = +8); STAR[63:48] = 0x20 -> SYSRET loads
-    // CS = 0x20 + 16 | 3 = 0x33 and SS = 0x20 + 8 | 3 = 0x2b.
+    // STAR[47:32] = kernel CS (SS = +8). STAR[63:48] = 0x23: SYSRET loads
+    // CS = 0x23 + 16 = 0x33 and SS = 0x23 + 8 = 0x2b. The RPL must be in
+    // STAR itself: Intel forces RPL 3 on both selectors, but AMD takes SS
+    // as is, and with 0x20 user code would run with SS = 0x28 (RPL 0),
+    // which the next IRET back to ring 3 rejects with #GP(0x28).
+    const SYSRET_BASE: u64 = 0x20 | 3;
     const _: () = assert!(USER_CS == 0x33 && USER_DS == 0x2b && KERNEL_CS == 0x08);
-    let star = (0x20u64 << 48) | ((KERNEL_CS as u64) << 32);
+    const _: () =
+        assert!((SYSRET_BASE + 16) as u16 == USER_CS && (SYSRET_BASE + 8) as u16 == USER_DS);
+    let star = (SYSRET_BASE << 48) | ((KERNEL_CS as u64) << 32);
     // SAFETY: standard SYSCALL configuration; the entry point is ours.
     unsafe {
         regs::wrmsr(IA32_EFER, regs::rdmsr(IA32_EFER) | 1); // SCE

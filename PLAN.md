@@ -99,7 +99,7 @@ xtask uses `fatfs`, `crc32fast`, `anyhow`, `regex`, `wait-timeout`.
   Anything else returns -38.
 - Arguments go in rdi, rsi, rdx, r10, r8. Returns are -errno with Linux numbers. **Preserve every register except
   rax/rcx/r11.** Ignore r10 on syscalls with three or fewer args (libc `__sc3` quirk).
-- GDT: 0x08 kcode, 0x10 kdata, 0x18 TSS, 0x2b udata, 0x33 ucode; STAR = (0x20<<48)|(0x08<<32); FMASK = 0x44700.
+- GDT: 0x08 kcode, 0x10 kdata, 0x18 TSS, 0x2b udata, 0x33 ucode; STAR = (0x23<<48)|(0x08<<32) (RPL 3 in STAR: AMD does not force it on SS); FMASK = 0x44700.
   Return with sysretq, plus a canonical-RCX check that falls back to iretq (fixes a latent bug in the reference).
 - Process start: ELF ET_EXEC at 0x400000, user stack of 16 KiB ending at 0x800000000000.
   `[argc][argv…][NULL][strings]` with sp = 0x7FFFFFFFFFF0 base; no envp/auxv.
