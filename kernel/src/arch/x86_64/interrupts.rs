@@ -80,6 +80,8 @@ isr_common:
     mov rdi, rsp
     call {dispatch}
     mov rsp, rax
+    // Now on the (possibly different) thread's stack: release the old one.
+    call {finish}
 .global isr_return
 isr_return:
     pop r15
@@ -105,6 +107,7 @@ isr_return:
     iretq
 "#,
     dispatch = sym trap_dispatch,
+    finish = sym crate::sched::scheduler::finish_switch,
 );
 
 unsafe extern "C" {
@@ -124,8 +127,10 @@ extern "sysv64" fn trap_dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
     // CPU's current stack; nothing else aliases it during dispatch.
     let f = unsafe { &mut *frame };
     match f.vector {
-        0..=31 => super::exceptions::handle(f),
+        0..=31 => {
+            super::exceptions::handle(f);
+            frame
+        }
         v => super::irq::dispatch(v as u8, f),
     }
-    frame
 }

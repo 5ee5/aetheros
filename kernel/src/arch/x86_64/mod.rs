@@ -7,6 +7,7 @@ pub mod interrupts;
 pub mod ioapic;
 pub mod irq;
 pub mod lapic;
+pub mod percpu;
 pub mod port;
 pub mod qemu;
 pub mod regs;
@@ -86,7 +87,7 @@ impl CpuTables {
 }
 
 // The BSP's descriptor tables. APs get their own in stage 6.
-static BSP_TABLES: CpuTables = CpuTables::new();
+pub static BSP_TABLES: CpuTables = CpuTables::new();
 
 /// Installs the BSP's GDT/TSS (with the double-fault IST) and the IDT.
 pub fn init_bsp() {

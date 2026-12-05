@@ -43,12 +43,15 @@ macro_rules! check {
 /// `check!(a == b)` that also prints both values on failure.
 #[macro_export]
 macro_rules! check_eq {
-    ($a:expr, $b:expr) => {{
-        let (a, b) = (&$a, &$b);
-        if !$crate::ktest::record(a == b, stringify!($a == $b), file!(), line!()) {
-            $crate::kprintln!("ktest:   left = {:?}, right = {:?}", a, b);
+    ($a:expr, $b:expr) => {
+        match (&$a, &$b) {
+            (a, b) => {
+                if !$crate::ktest::record(a == b, stringify!($a == $b), file!(), line!()) {
+                    $crate::kprintln!("ktest:   left = {:?}, right = {:?}", a, b);
+                }
+            }
         }
-    }};
+    };
 }
 
 #[doc(hidden)]

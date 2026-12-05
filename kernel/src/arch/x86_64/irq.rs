@@ -21,11 +21,18 @@ pub fn register(vector: u8, handler: Handler) {
     assert!(prev == 0, "vector {vector:#x} already has a handler");
 }
 
-pub(super) fn dispatch(vector: u8, f: &mut TrapFrame) {
+/// Handles a hardware interrupt; returns the frame to resume (a different
+/// one when the scheduler switched threads).
+pub(super) fn dispatch(vector: u8, f: &mut TrapFrame) -> *mut TrapFrame {
+    let frame: *mut TrapFrame = f;
     match vector {
-        vectors::SPURIOUS => return, // no EOI for spurious interrupts
+        vectors::SPURIOUS => return frame, // no EOI for spurious interrupts
+        vectors::YIELD => return crate::sched::scheduler::on_yield(frame),
         vectors::TIMER => {
             TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
+            // EOI first: the switch below may not come back here for a while.
+            lapic::eoi();
+            return crate::sched::scheduler::on_timer(frame);
         }
         _ => {}
     }
@@ -34,12 +41,11 @@ pub(super) fn dispatch(vector: u8, f: &mut TrapFrame) {
         // SAFETY: only `register` stores into HANDLERS, always a `Handler`.
         let handler: Handler = unsafe { core::mem::transmute::<usize, Handler>(h) };
         handler(f);
-    } else if vector != vectors::TIMER {
+    } else {
         log::warn!("irq: unexpected vector {vector:#x}");
     }
-    if vector != vectors::YIELD {
-        lapic::eoi();
-    }
+    lapic::eoi();
+    frame
 }
 
 fn timer_ticks() {

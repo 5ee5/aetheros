@@ -15,6 +15,7 @@ mod drivers;
 mod ktest;
 mod mem;
 mod panic;
+mod sched;
 mod sync;
 
 use bootinfo::BootInfo;
@@ -74,6 +75,11 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
     acpi::init(bi.rsdp);
     arch::x86_64::lapic::init_bsp(acpi::madt().lapic_address);
+    // SAFETY: first per-CPU install on the BSP, interrupts still off.
+    unsafe {
+        arch::x86_64::percpu::install(0, arch::x86_64::lapic::id(), &arch::x86_64::BSP_TABLES)
+    };
+    sched::init();
     arch::x86_64::lapic::calibrate_and_start_timer();
     arch::x86_64::ioapic::init();
     drivers::ps2kbd::init();

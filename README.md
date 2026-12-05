@@ -15,7 +15,7 @@ See [PLAN.md](PLAN.md) for the stage plan, module layout, and how each C subsyst
 | 2 | GDT/TSS/IDT, exceptions, double-fault IST, panic backtraces | ✅ |
 | 3 | PMM, VMM, kernel heap, guard page | ✅ |
 | 4 | ACPI/MADT, LAPIC/IOAPIC, APIC timer, PS/2 keyboard | ✅ |
-| 5 | Threads, preemptive scheduler, spinlocks, mutexes | ⏳ |
+| 5 | Threads, preemptive scheduler, spinlocks, mutexes | ✅ |
 | 6 | SMP bring-up, per-CPU data, idle threads | ⏳ |
 | 7 | Processes, ring 3, SYSCALL/SYSRET, user copies with fixups | ⏳ |
 | 8 | VFS + ext2 (AHCI, NVMe), reference shell boots | ⏳ |

@@ -58,7 +58,7 @@ pub fn all() -> Vec<Scenario> {
             "test crash=kstack-guard",
             vec![
                 Expect(r"^kernel panic: page fault \(#PF\) in kernel mode$", 30),
-                Expect(r"cr2=0xffff980000000ff8 \(write to non-present page\)", 1),
+                Expect(r"cr2=0xffff98000[0-9a-f]{4}ff8 \(write to non-present page\)", 1),
             ],
         ),
         crash(
