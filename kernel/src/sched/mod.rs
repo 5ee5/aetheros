@@ -67,6 +67,21 @@ pub fn sleep_ms(ms: u64) -> Result<(), Interrupted> {
 }
 
 static REAPER: WaitQueue = WaitQueue::new();
+/// The reaper holds a batch it has taken off the zombie list.
+static REAPING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Waits (up to a second) until every dead thread has been freed, so
+/// tests that count free frames see a quiet system.
+pub fn quiesce() {
+    let deadline = time::now_ms() + 1000;
+    let busy = || {
+        !scheduler::RQ.lock().zombies.is_empty()
+            || REAPING.load(core::sync::atomic::Ordering::Acquire)
+    };
+    while busy() && time::now_ms() < deadline {
+        let _ = sleep_ms(1);
+    }
+}
 
 pub(crate) fn reaper_wakeup() {
     REAPER.wake_all();
@@ -86,9 +101,13 @@ fn reaper() {
                 .partition(|t| !t.on_cpu.load(core::sync::atomic::Ordering::Acquire));
             rq.zombies = keep;
             dead = gone;
+            if !dead.is_empty() {
+                REAPING.store(true, core::sync::atomic::Ordering::Release);
+            }
             !dead.is_empty()
         });
         drop(dead);
+        REAPING.store(false, core::sync::atomic::Ordering::Release);
     }
 }
 

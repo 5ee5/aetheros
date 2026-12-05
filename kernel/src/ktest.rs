@@ -86,6 +86,7 @@ pub fn run_all() -> ! {
             suite = t.suite;
             crate::kprintln!("ktest: [{suite}]");
         }
+        crate::sched::quiesce();
         (t.func)();
         let _ = t.name;
     }

@@ -1,5 +1,6 @@
 //! Memory management.
 pub mod addr;
+pub mod dma;
 pub mod early;
 pub mod heap;
 pub mod kstack;

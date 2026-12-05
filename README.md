@@ -18,7 +18,7 @@ See [PLAN.md](PLAN.md) for the stage plan, module layout, and how each C subsyst
 | 5 | Threads, preemptive scheduler, spinlocks, mutexes | ✅ |
 | 6 | SMP bring-up, per-CPU data, idle threads | ✅ |
 | 7 | Processes, ring 3, SYSCALL/SYSRET, user copies with fixups | ✅ |
-| 8 | VFS + ext2 (AHCI, NVMe), reference shell boots | ⏳ |
+| 8 | VFS + ext2 (AHCI, NVMe), reference shell boots | ✅ |
 | 9 | Pipes, Ctrl+C, credentials, permissions, login | ⏳ |
 | 10 | e1000, ARP/DHCP/IPv4/ICMP/UDP/DNS/TCP, sockets, `wget` | ⏳ |
 | 11 | xHCI, USB mass storage, USB HID keyboard, USB image | ⏳ |
@@ -44,7 +44,7 @@ Requirements:
 git clone https://github.com/5ee5/AetherOS reference   # spec + C userland (read-only)
 
 cargo xtask build      # loader (.efi) + kernel (ELF)
-cargo xtask disk       # target/xtask/aetheros.img: GPT with ESP (+ ext2 root, later)
+cargo xtask disk       # target/xtask/aetheros.img: GPT: ESP + ext2 root with the reference userland
 cargo xtask run        # boot in QEMU; serial on stdio  (--nvme, --usb, --smp N, --headless)
 cargo xtask test       # non-interactive smoke tests over serial
 cargo xtask userland   # build the reference C userland into target/user

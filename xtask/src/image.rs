@@ -38,7 +38,13 @@ fn build_esp(path: &Path, files: &BootFiles, cmdline: &str) -> Result<()> {
 }
 
 /// Builds `out`: GPT, partition 1 = ESP, partition 2 = optional root image.
-pub fn build_disk(out: &Path, files: &BootFiles, cmdline: &str, root: Option<&Path>) -> Result<()> {
+/// Returns the root partition's byte offset and length (0, 0 without one).
+pub fn build_disk(
+    out: &Path,
+    files: &BootFiles,
+    cmdline: &str,
+    root: Option<&Path>,
+) -> Result<(u64, u64)> {
     let esp_path = out.with_extension("esp");
     build_esp(&esp_path, files, cmdline).context("building ESP")?;
 
@@ -78,5 +84,5 @@ pub fn build_disk(out: &Path, files: &BootFiles, cmdline: &str, root: Option<&Pa
         img.write_all(&fs::read(r)?)?;
     }
     fs::remove_file(&esp_path)?;
-    Ok(())
+    Ok(if root.is_some() { (root_first * SECTOR, root_len) } else { (0, 0) })
 }

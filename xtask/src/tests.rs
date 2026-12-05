@@ -1,6 +1,7 @@
 //! The smoke-test scenarios run by `cargo xtask test`, one group per stage.
 //! Every stage keeps all earlier scenarios.
 
+use crate::qemu::DiskBus;
 use crate::scenario::{EXIT_FAILURE, Scenario, Step::*};
 
 /// A boot that must die with a reported fault (and nothing worse).
@@ -99,7 +100,8 @@ pub fn all() -> Vec<Scenario> {
             steps: vec![
                 Expect(r"^cpu: syscall/sysret ready", 10),
                 Expect(r"^Hello from userspace!$", 20),
-                Expect(r"^init: `hello` exited with status 0$", 10),
+                // hello also prints /hello.txt from the root disk (no newline).
+                Expect(r"^Hello from ext2!init: `hello` exited with status 0$", 10),
                 Expect(r"^usertest: argc=3 \[usertest\] \[two words\] \[x\]$", 10),
                 Expect(r"^usertest: ok$", 10),
                 Expect(r"^init: `usertest two words x` exited with status 7$", 10),
@@ -114,6 +116,78 @@ pub fn all() -> Vec<Scenario> {
                 Expect(r"^init: 16 processes, no frames leaked$", 20),
             ],
             ..Scenario::new("userspace", "userspace test")
+        },
+        // Stage 8: ext2 root over AHCI, the reference shell and /bin tools.
+        Scenario {
+            steps: vec![
+                Expect(r"^block: ahci0 \(\d+ MiB\)$", 30),
+                Expect(r"^vfs: mounted ext2 root on ahci partition 1", 10),
+                Expect(r"^AetherOS shell", 10),
+                Expect(r"/ # ", 5),
+                Send("cat /hello.txt"),
+                Expect(r"Hello from ext2!", 5),
+                Send("hello"),
+                Expect(r"^Hello from userspace!\nHello from ext2!", 5),
+                Send("mkdir /work"),
+                Send("cd /work"),
+                Expect(r"/work # ", 5),
+                Send("echo first line > notes"),
+                Send("cat notes"),
+                Expect(r"^first line$", 5),
+                Send("cp notes copy"),
+                Send("mv copy moved"),
+                Send("ls"),
+                Expect(r"^moved\s*\n.*notes|notes\s*\n.*moved", 5),
+                Send("wc notes"),
+                Expect(r"\b1\s+2\s+11\b", 5),
+                Send("stat notes"),
+                Expect(r"(?i)size:?\s+11", 5),
+                Send("rm moved"),
+                Send("rm notes"),
+                Send("cd /"),
+                Send("rmdir /work"),
+                Send("ls /"),
+                Expect(r"^bin$", 5),
+                Send("pwd"),
+                Expect(r"^/$", 5),
+                Send("uname"),
+                Expect(r"^AetherOS 2\.0 x86_64", 5),
+                Send("ps"),
+                Expect(r"^  PID   UID  NAME\n\s+1\s+0  shell\n\s+\d+\s+0  ps$", 5),
+                Send("df"),
+                Expect(r"^/dev/sda0 .* /$", 5),
+                Send("free"),
+                Expect(r"(?i)mem", 5),
+                Send("nosuchcmd"),
+                Expect(r"(?i)not found|unknown|no such", 5),
+                Send("exit"),
+                Expect(r"^init: shell \(pid 1\) exited with status 0$", 10),
+            ],
+            ..Scenario::new("shell", "test init=/bin/shell")
+        },
+        // The same root over NVMe.
+        Scenario {
+            bus: DiskBus::Nvme,
+            steps: vec![
+                Expect(r"^block: nvme0n1 \(\d+ MiB\)$", 30),
+                Expect(r"^vfs: mounted ext2 root on nvme partition 1", 10),
+                Expect(r"/ # ", 10),
+                Send("echo over nvme > /n.txt"),
+                Send("cat /n.txt"),
+                Expect(r"^over nvme$", 5),
+                Send("rm /n.txt"),
+                Send("exit"),
+                Expect(r"^init: shell \(pid 1\) exited with status 0$", 10),
+            ],
+            ..Scenario::new("shell-nvme", "test init=/bin/shell")
+        },
+        Scenario {
+            bus: DiskBus::Nvme,
+            steps: vec![
+                Expect(r"^vfs: mounted ext2 root on nvme", 30),
+                Expect(r"^ktest: \d+ run, 0 failed$", 60),
+            ],
+            ..Scenario::new("ktest-nvme", "ktest")
         },
         // Same tests on a uniprocessor and on a wider machine.
         Scenario {

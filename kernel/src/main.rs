@@ -8,10 +8,12 @@ extern crate alloc;
 
 mod acpi;
 mod arch;
+mod block;
 mod boot;
 mod console;
 mod crashtest;
 mod drivers;
+mod fs;
 mod ktest;
 mod mem;
 mod panic;
@@ -86,12 +88,16 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     sched::init();
     arch::x86_64::lapic::calibrate_and_start_timer();
     arch::x86_64::ioapic::init();
+    arch::x86_64::rtc::init();
     arch::x86_64::tlb::init();
     let cpus = arch::x86_64::smp::start_aps();
     info!("smp: {cpus} cpus online");
     drivers::ps2kbd::init();
     console::serial::enable_rx_interrupt();
     arch::x86_64::cpu::enable_interrupts();
+    drivers::ahci::init();
+    drivers::nvme::init();
+    fs::mount_root();
 
     info!("kernel: initialization complete");
 
@@ -107,9 +113,11 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     if boot::cmdline_flag("echo") {
         echo_console();
     }
-    if boot::cmdline_flag("test") {
+    let init = boot::cmdline_value("init");
+    if boot::cmdline_flag("test") && init.is_none() {
         qemu::exit(qemu::ExitCode::Success);
     }
+    user::start_init(init);
     loop {
         // SAFETY: wait for the next interrupt (IF is set).
         unsafe { core::arch::asm!("hlt") };

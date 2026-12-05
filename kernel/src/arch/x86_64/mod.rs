@@ -12,6 +12,7 @@ pub mod percpu;
 pub mod port;
 pub mod qemu;
 pub mod regs;
+pub mod rtc;
 pub mod smp;
 pub mod syscall;
 pub mod time;

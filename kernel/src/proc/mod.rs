@@ -8,7 +8,9 @@
 //! dropped by the reaper once the thread is off its CPU, so the address
 //! space (freed in `Drop`) is never in use when it goes away.
 
+pub mod cred;
 pub mod elf;
+pub mod fd;
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -25,6 +27,8 @@ use crate::sched::thread::Thread;
 use crate::sched::{self, WaitQueue};
 use crate::sync::IrqSpinLock;
 use crate::syscall::Errno;
+use cred::Cred;
+use fd::FdTable;
 
 /// Exclusive top of the user stack (the end of the lower half).
 pub const USER_STACK_TOP: u64 = 0x0000_8000_0000_0000;
@@ -40,6 +44,9 @@ pub struct Process {
     /// 0 when spawned by the kernel or orphaned.
     pub ppid: AtomicU32,
     pub name: String,
+    pub cred: IrqSpinLock<Cred>,
+    pub cwd: IrqSpinLock<String>,
+    pub fds: IrqSpinLock<FdTable>,
     space: Option<AddressSpace>,
     thread: IrqSpinLock<Weak<Thread>>,
     exited: AtomicBool,
@@ -129,8 +136,30 @@ fn build_stack(space: &AddressSpace, argv: &[&str]) -> u64 {
     sp
 }
 
+/// A process that is fully built but not yet running: the caller sets
+/// credentials, descriptors etc. first, then calls [`Prepared::start`].
+pub struct Prepared {
+    pub process: Arc<Process>,
+    thread: Arc<Thread>,
+}
+
+impl Prepared {
+    pub fn start(self) -> Arc<Process> {
+        TABLE.lock().insert(self.process.pid, self.process.clone());
+        sched::start(self.thread);
+        self.process
+    }
+}
+
 /// Creates a process from an ELF image and starts it.
 pub fn spawn(image: &[u8], argv: &[&str]) -> Result<Arc<Process>, Errno> {
+    Ok(prepare(image, argv, None)?.start())
+}
+
+/// Builds a process from an ELF image. It inherits the caller's
+/// credentials and working directory; `name` defaults to the basename of
+/// `argv[0]`.
+pub fn prepare(image: &[u8], argv: &[&str], name: Option<&str>) -> Result<Prepared, Errno> {
     if argv.len() > MAX_ARGS || argv.iter().any(|a| a.len() > MAX_ARG_LEN) {
         return Err(Errno::E2BIG);
     }
@@ -155,11 +184,19 @@ pub fn spawn(image: &[u8], argv: &[&str]) -> Result<Arc<Process>, Errno> {
             return Err(e);
         }
     };
-    let name = argv.first().map(|a| a.rsplit('/').next().unwrap_or(a)).unwrap_or("?");
+    let name =
+        name.or_else(|| argv.first().map(|a| a.rsplit('/').next().unwrap_or(a))).unwrap_or("?");
+    let name: String = name.chars().take(31).collect();
+    let parent = current();
     let proc = Arc::new(Process {
         pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
-        ppid: AtomicU32::new(current().map_or(0, |p| p.pid)),
-        name: String::from(name),
+        ppid: AtomicU32::new(parent.as_ref().map_or(0, |p| p.pid)),
+        name: name.clone(),
+        cred: IrqSpinLock::new(parent.as_ref().map_or(Cred::ROOT, |p| *p.cred.lock())),
+        cwd: IrqSpinLock::new(
+            parent.as_ref().map_or_else(|| String::from("/"), |p| p.cwd.lock().clone()),
+        ),
+        fds: IrqSpinLock::new(FdTable::new()),
         space: Some(space),
         thread: IrqSpinLock::new(Weak::new()),
         exited: AtomicBool::new(false),
@@ -167,17 +204,18 @@ pub fn spawn(image: &[u8], argv: &[&str]) -> Result<Arc<Process>, Errno> {
         exit_wq: WaitQueue::new(),
     });
     let thread =
-        Thread::new_user(name, proc.clone(), proc.root(), entry, sp).ok_or(Errno::ENOMEM)?;
+        Thread::new_user(&name, proc.clone(), proc.root(), entry, sp).ok_or(Errno::ENOMEM)?;
     *proc.thread.lock() = Arc::downgrade(&thread);
-    TABLE.lock().insert(proc.pid, proc.clone());
-    sched::start(thread);
-    Ok(proc)
+    Ok(Prepared { process: proc, thread })
 }
 
 /// Ends the calling process with `status` (low 8 bits kept, as the
 /// reference).
 pub fn exit(status: i32) -> ! {
     let me = current().expect("proc::exit from a kernel thread");
+    // Close every descriptor first: pipe peers see EOF right away.
+    let open = me.fds.lock().clear();
+    drop(open);
     me.status.store(status, Ordering::Relaxed);
     me.exited.store(true, Ordering::Release);
     me.exit_wq.wake_all();

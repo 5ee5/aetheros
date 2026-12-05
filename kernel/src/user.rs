@@ -4,6 +4,7 @@
 
 use alloc::vec::Vec;
 
+use crate::fs::vfs::Ctx;
 use crate::proc;
 
 include!(concat!(env!("OUT_DIR"), "/user_blobs.rs"));
@@ -73,4 +74,29 @@ pub fn smoke() {
     } else {
         log::warn!("init: leak check failed: ok {ok1}/{ok2}, free frames {before} -> {after}");
     }
+}
+
+/// Starts the first user process: `init=<path>` from the command line,
+/// else /bin/login, else the embedded shell. A watcher thread reports its
+/// exit (and ends a `test` run there).
+pub fn start_init(path: Option<&str>) {
+    let path = path.unwrap_or("/bin/login");
+    let started = match crate::syscall::prepare_path(&Ctx::kernel(), path, &[path]) {
+        Ok(p) => Some(p.start()),
+        Err(_) => {
+            log::info!("kernel: {path} not found, using embedded shell");
+            embedded("shell").and_then(|img| proc::spawn(img, &["shell"]).ok())
+        }
+    };
+    let Some(init) = started else {
+        log::warn!("kernel: no init program");
+        return;
+    };
+    crate::sched::spawn("init-watch", move || {
+        let status = proc::wait_kernel(&init);
+        log::info!("init: {} (pid {}) exited with status {status}", init.name, init.pid);
+        if crate::boot::cmdline_flag("test") {
+            crate::arch::x86_64::qemu::exit(crate::arch::x86_64::qemu::ExitCode::Success);
+        }
+    });
 }

@@ -4,6 +4,7 @@ mod build;
 mod gpt;
 mod image;
 mod qemu;
+mod rootfs;
 mod scenario;
 mod symbolize;
 mod tests;
@@ -65,11 +66,23 @@ fn opt_value(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
+/// The ext2 root image (needs the reference userland and e2fsprogs).
+fn root_image() -> Result<Option<PathBuf>> {
+    match userland::build().and_then(|u| rootfs::build(&u)) {
+        Ok(img) => Ok(Some(img)),
+        Err(e) => {
+            eprintln!("xtask: warning: no root file system ({e:#})");
+            Ok(None)
+        }
+    }
+}
+
 fn disk(args: &[String]) -> Result<PathBuf> {
     let files = build::build_all()?;
     let cmdline = opt_value(args, "--cmdline").unwrap_or_default();
     let out = build::out_dir()?.join("aetheros.img");
-    image::build_disk(&out, &files, &cmdline, None)?;
+    let root = root_image()?;
+    image::build_disk(&out, &files, &cmdline, root.as_deref())?;
     Ok(out)
 }
 
@@ -108,13 +121,19 @@ fn test(filter: &[String]) -> Result<()> {
     if scenarios.is_empty() {
         bail!("no scenario matches {filter:?}");
     }
+    let root = root_image()?;
     let mut failed = Vec::new();
     for s in &scenarios {
         let img = out.join(format!("test-{}.img", s.name));
         let log = out.join(format!("test-{}.log", s.name));
-        image::build_disk(&img, &files, s.cmdline, None)?;
+        let (root_off, root_len) = image::build_disk(&img, &files, s.cmdline, root.as_deref())?;
         let start = std::time::Instant::now();
-        match scenario::run(s, &img, &log, &files.kernel) {
+        // Whatever the kernel did to the root file system, it must still be
+        // consistent afterwards.
+        let checked = scenario::run(s, &img, &log, &files.kernel).and_then(|()| {
+            if root_len > 0 { rootfs::fsck_partition(&img, root_off, root_len) } else { Ok(()) }
+        });
+        match checked {
             Ok(()) => println!("test {:<20} ok ({:.1}s)", s.name, start.elapsed().as_secs_f32()),
             Err(e) => {
                 println!("test {:<20} FAILED: {e:#}", s.name);

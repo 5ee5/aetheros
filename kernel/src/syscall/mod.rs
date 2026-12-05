@@ -2,7 +2,11 @@
 //! layouts are the reference ABI (see PLAN.md); errors are `-errno` with
 //! Linux numbering.
 
-mod console;
+mod fs;
+mod io;
+mod process;
+
+pub use process::prepare_path;
 
 use crate::arch::x86_64::syscall::SyscallFrame;
 use crate::mem::uaccess::{self, Fault};
@@ -92,22 +96,43 @@ pub mod nr {
     pub const DISKINFO: u64 = 605;
 }
 
-/// waitpid option: don't block.
-const WNOHANG: u64 = 1;
-
 /// Entered from `syscall_entry` with interrupts enabled, on the thread's
 /// kernel stack.
 pub extern "sysv64" fn dispatch(f: &mut SyscallFrame) {
-    let (a0, a1, a2) = (f.rdi, f.rsi, f.rdx);
+    let (a0, a1, a2, a3) = (f.rdi, f.rsi, f.rdx, f.r10);
     let r = match f.rax {
-        nr::READ => console::read(a0, a1, a2),
-        nr::WRITE => console::write(a0, a1, a2),
-        nr::EXIT => proc::exit((a0 & 0xff) as i32),
-        nr::GETPID => Ok(proc::current().map_or(0, |p| p.pid) as i64),
-        nr::WAITPID => sys_waitpid(a0, a1, a2),
+        nr::READ => io::read(a0, a1, a2),
+        nr::WRITE => io::write(a0, a1, a2),
+        nr::OPEN => io::open(a0, a1),
+        nr::CLOSE => io::close(a0),
+        nr::STAT => fs::stat(a0, a1),
         nr::SLEEP_MS => crate::sched::sleep_ms(a0).map(|_| 0).map_err(|_| Errno::EINTR),
-        nr::KILL => sys_kill(a0),
-        _ => Err(Errno::ENOSYS),
+        nr::GETPID => Ok(proc::current().map_or(0, |p| p.pid) as i64),
+        nr::EXIT => proc::exit((a0 & 0xff) as i32),
+        nr::WAITPID => process::waitpid(a0, a1, a2),
+        nr::KILL => process::kill(a0),
+        nr::GETCWD => fs::getcwd(a0, a1),
+        nr::CHDIR => fs::chdir(a0),
+        nr::RENAME => fs::rename(a0, a1),
+        nr::MKDIR => fs::mkdir(a0),
+        nr::RMDIR => fs::rmdir(a0),
+        nr::UNLINK => fs::unlink(a0),
+        nr::CHMOD => fs::chmod(a0, a1),
+        nr::CHOWN => fs::chown(a0, a1, a2),
+        nr::GETUID | nr::GETGID | nr::GETEUID | nr::GETEGID => process::ids(f.rax, 0),
+        nr::SETUID | nr::SETGID | nr::SETEUID | nr::SETEGID => process::ids(f.rax, a0),
+        nr::REBOOT => process::reboot(a0),
+        nr::SPAWN => process::spawn(a0, a1, a2, a3),
+        nr::SPAWN_AS => process::spawn_as(a0, a1, a2, a3),
+        nr::LISTDIR => fs::listdir(a0, a1, a2, a3),
+        nr::CREAT => fs::creat(a0),
+        nr::PS_LIST => process::ps_list(a0, a1),
+        nr::MEMINFO => process::meminfo(a0),
+        nr::DISKINFO => fs::diskinfo(a0),
+        n => {
+            log::warn!("syscall: unknown nr={n}");
+            Err(Errno::ENOSYS)
+        }
     };
     f.rax = match r {
         Ok(v) => v as u64,
@@ -118,27 +143,4 @@ pub extern "sysv64" fn dispatch(f: &mut SyscallFrame) {
     if crate::sched::current().kill_pending() || f.rip >= uaccess::USER_LIMIT {
         proc::exit(proc::KILLED_STATUS);
     }
-}
-
-fn sys_waitpid(pid: u64, status_ptr: u64, options: u64) -> SysResult {
-    let pid32 = u32::try_from(pid).map_err(|_| Errno::ECHILD)?;
-    match proc::waitpid(pid32, options & WNOHANG != 0)? {
-        None => Ok(0),
-        Some(status) => {
-            if status_ptr != 0 {
-                // Best-effort, as the reference.
-                let _ = uaccess::write_user(status_ptr, &((status & 0xff) << 8));
-            }
-            Ok(pid as i64)
-        }
-    }
-}
-
-fn sys_kill(pid: u64) -> SysResult {
-    let p = u32::try_from(pid).ok().and_then(proc::find).ok_or(Errno::ESRCH)?;
-    if p.has_exited() {
-        return Err(Errno::ESRCH);
-    }
-    p.kill();
-    Ok(0)
 }
