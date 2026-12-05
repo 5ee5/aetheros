@@ -1,0 +1,103 @@
+//! AetherOS kernel (Rust rewrite).
+#![no_std]
+#![no_main]
+// Subsystem APIs land ahead of their callers during the staged bring-up.
+#![allow(dead_code)]
+
+mod arch;
+mod boot;
+mod console;
+mod ktest;
+mod mem;
+mod panic;
+mod sync;
+
+use bootinfo::BootInfo;
+use core::arch::naked_asm;
+use log::info;
+
+use arch::x86_64::qemu;
+
+const BOOT_STACK_SIZE: usize = 64 * 1024;
+
+/// Boot stack. The lowest page is a guard page; it is unmapped once the VMM
+/// is up (stage 3).
+#[repr(C, align(4096))]
+struct BootStack([u8; 4096 + BOOT_STACK_SIZE]);
+
+static mut BOOT_STACK: BootStack = BootStack([0; 4096 + BOOT_STACK_SIZE]);
+
+/// Kernel entry. The loader jumps here with RDI = direct-map address of the
+/// BootInfo, interrupts in whatever state firmware left them, on the firmware
+/// stack (identity mapped).
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text.entry")]
+unsafe extern "sysv64" fn _start(_boot_info: *const BootInfo) -> ! {
+    naked_asm!(
+        "cli",
+        "lea rsp, [rip + {stack} + {size}]",
+        "xor ebp, ebp",
+        "call {main}",
+        "ud2",
+        stack = sym BOOT_STACK,
+        size = const 4096 + BOOT_STACK_SIZE,
+        main = sym kernel_main,
+    )
+}
+
+extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
+    console::serial::init();
+    console::logger::init(log::LevelFilter::Info);
+    info!("aetheros: kernel entered");
+
+    // SAFETY: the loader passes a direct-map pointer to a BOOT_INFO page that
+    // the kernel never frees; it is validated in `boot::init`.
+    boot::init(unsafe { &*boot_info });
+    print_boot_summary();
+
+    let bi = boot::info();
+    match console::fb::init(&bi.framebuffer) {
+        Some((w, h)) => info!("fb: {w}x{h}"),
+        None => info!("fb: none"),
+    }
+
+    info!("kernel: initialization complete");
+
+    if boot::cmdline_flag("ktest") {
+        ktest::run_all();
+    }
+    if boot::cmdline_flag("test") {
+        qemu::exit(qemu::ExitCode::Success);
+    }
+    arch::x86_64::cpu::halt_forever()
+}
+
+fn print_boot_summary() {
+    let bi = boot::info();
+    info!("boot: cmdline \"{}\"", boot::cmdline());
+    info!(
+        "boot: kernel virt {:#x}..{:#x} phys {:#x}..{:#x}",
+        bi.kernel_virt_start, bi.kernel_virt_end, bi.kernel_phys_start, bi.kernel_phys_end
+    );
+    info!("boot: rsdp {:#x}, page tables {:#x}", bi.rsdp, bi.page_table_root);
+    let mut usable = 0u64;
+    let mut regions = 0;
+    for d in boot::memory_map() {
+        regions += 1;
+        if d.ty == bootinfo::memtype::CONVENTIONAL {
+            usable += d.number_of_pages * 4096;
+        }
+    }
+    info!("boot: memory map {regions} regions, {} MiB conventional", usable >> 20);
+}
+
+fn bootinfo_sane() {
+    let bi = boot::info();
+    check!(bi.validate().is_ok());
+    check!(bi.kernel_virt_start == bootinfo::KERNEL_VMA_BASE);
+    check!(bi.kernel_phys_start.is_multiple_of(4096));
+    check!(boot::memory_map().any(|d| d.ty == bootinfo::memtype::KERNEL));
+    check!(bi.rsdp != 0);
+}
+ktest!("boot", bootinfo_sane);

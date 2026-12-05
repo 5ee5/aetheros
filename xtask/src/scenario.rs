@@ -1,0 +1,197 @@
+//! Serial-driven smoke tests: boot an image in QEMU, then match/send lines.
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Child, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use regex::Regex;
+use wait_timeout::ChildExt;
+
+use crate::qemu::{DiskBus, Machine};
+
+/// QEMU exit status for `isa-debug-exit` value 0x10 (kernel says success).
+pub const EXIT_SUCCESS: i32 = 33;
+
+#[allow(dead_code)] // Send/SendRaw drive the interactive scenarios of later stages.
+pub enum Step {
+    /// Wait until the regex matches output after the previous match.
+    Expect(&'static str, u64),
+    /// Type a line on the serial console (a newline is appended).
+    Send(&'static str),
+    /// Send raw bytes (e.g. "\x03" for Ctrl+C).
+    SendRaw(&'static str),
+}
+
+pub struct Scenario {
+    pub name: &'static str,
+    pub cmdline: &'static str,
+    pub bus: DiskBus,
+    pub smp: u32,
+    pub net: bool,
+    pub usb_keyboard: bool,
+    pub steps: Vec<Step>,
+    /// Expected QEMU exit status; `None` means kill QEMU after the steps.
+    pub exit: Option<i32>,
+    /// Output that must never appear (in addition to the default set).
+    pub forbid: Vec<&'static str>,
+    /// Replace the default forbidden set (for deliberate-crash tests).
+    pub allow_crash: bool,
+}
+
+impl Scenario {
+    pub fn new(name: &'static str, cmdline: &'static str) -> Self {
+        Self {
+            name,
+            cmdline,
+            bus: DiskBus::Ahci,
+            smp: 4,
+            net: false,
+            usb_keyboard: false,
+            steps: Vec::new(),
+            exit: Some(EXIT_SUCCESS),
+            forbid: Vec::new(),
+            allow_crash: false,
+        }
+    }
+}
+
+const DEFAULT_FORBID: &[&str] =
+    &[r"(?i)kernel panic", r"(?i)triple fault", r"(?i)unhandled", r"ktest: FAIL"];
+
+struct Console {
+    rx: Receiver<Vec<u8>>,
+    text: String,
+    cursor: usize,
+    log: File,
+}
+
+impl Console {
+    fn pump(&mut self, wait: Duration) {
+        if let Ok(chunk) = self.rx.recv_timeout(wait) {
+            self.absorb(chunk);
+            while let Ok(more) = self.rx.try_recv() {
+                self.absorb(more);
+            }
+        }
+    }
+
+    fn absorb(&mut self, chunk: Vec<u8>) {
+        let _ = self.log.write_all(&chunk);
+        self.text.push_str(&String::from_utf8_lossy(&chunk).replace('\r', ""));
+    }
+
+    fn expect(&mut self, child: &mut Child, pattern: &str, secs: u64) -> Result<()> {
+        let re = Regex::new(&format!("(?m){pattern}"))?;
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            if let Some(m) = re.find(&self.text[self.cursor..]) {
+                self.cursor += m.end();
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("timed out after {secs}s waiting for /{pattern}/");
+            }
+            if let Some(status) = child.try_wait()? {
+                self.pump(Duration::from_millis(200));
+                if re.is_match(&self.text[self.cursor..]) {
+                    continue;
+                }
+                bail!("QEMU exited ({status}) while waiting for /{pattern}/");
+            }
+            self.pump(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Runs one scenario against a prepared disk image. `log_path` receives the
+/// raw serial output.
+pub fn run(s: &Scenario, image: &Path, log_path: &Path, kernel_elf: &Path) -> Result<()> {
+    let machine = Machine {
+        image,
+        bus: s.bus,
+        smp: s.smp,
+        memory_mib: 512,
+        net: s.net,
+        usb_keyboard: s.usb_keyboard,
+        headless: true,
+        extra: Vec::new(),
+    };
+    let mut child = machine
+        .command()?
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("spawning qemu-system-x86_64")?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut con = Console { rx, text: String::new(), cursor: 0, log: File::create(log_path)? };
+
+    let result = (|| -> Result<()> {
+        for step in &s.steps {
+            match step {
+                Step::Expect(p, secs) => con.expect(&mut child, p, *secs)?,
+                Step::Send(line) => {
+                    stdin.write_all(line.as_bytes())?;
+                    stdin.write_all(b"\r")?;
+                    stdin.flush()?;
+                }
+                Step::SendRaw(bytes) => {
+                    stdin.write_all(bytes.as_bytes())?;
+                    stdin.flush()?;
+                }
+            }
+        }
+        match s.exit {
+            Some(want) => {
+                let status = child.wait_timeout(Duration::from_secs(60))?;
+                con.pump(Duration::from_millis(200));
+                match status.and_then(|st| st.code()) {
+                    Some(code) if code == want => Ok(()),
+                    Some(code) => bail!("QEMU exit status {code}, expected {want}"),
+                    None => bail!("QEMU did not exit (expected status {want})"),
+                }
+            }
+            None => Ok(()),
+        }
+    })();
+
+    let _ = child.kill();
+    let _ = child.wait();
+    con.pump(Duration::from_millis(100));
+
+    let mut problems = Vec::new();
+    if let Err(e) = result {
+        problems.push(format!("{e:#}"));
+    }
+    let defaults: &[&str] = if s.allow_crash { &[] } else { DEFAULT_FORBID };
+    for pat in defaults.iter().chain(&s.forbid) {
+        if let Some(m) = Regex::new(&format!("(?m){pat}"))?.find(&con.text) {
+            let line = con.text[..m.start()].lines().count() + 1;
+            problems.push(format!("forbidden output /{pat}/ on line {line}"));
+        }
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    eprintln!("---- serial tail ({}) ----", log_path.display());
+    let tail: Vec<&str> = con.text.lines().rev().take(40).collect();
+    for l in tail.iter().rev() {
+        eprintln!("{l}");
+    }
+    crate::symbolize::print_backtraces(&con.text, kernel_elf);
+    bail!("{}", problems.join("; "))
+}

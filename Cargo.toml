@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["bootinfo", "bootloader", "kernel", "xtask"]
+# Only the host tool builds with a bare `cargo build`; the OS crates need
+# their own targets and are built through `cargo xtask`.
+default-members = ["xtask"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+bootinfo = { path = "bootinfo" }
+log = "0.4"
+spin = "0.12"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+debug = "line-tables-only"

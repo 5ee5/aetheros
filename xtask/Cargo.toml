@@ -1,0 +1,12 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+regex = "1"
+fatfs = "0.3"
+crc32fast = "1"
+wait-timeout = "0.2"
