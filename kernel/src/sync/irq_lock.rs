@@ -32,16 +32,24 @@ impl<T> IrqSpinLock<T> {
 }
 
 impl<T: ?Sized> IrqSpinLock<T> {
+    #[track_caller]
     pub fn lock(&self) -> IrqSpinLockGuard<'_, T> {
         let irq_was_enabled = cpu::interrupts_enabled();
         cpu::disable_interrupts();
+        let mut spins = 0u64;
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             while self.locked.load(Ordering::Relaxed) {
+                // With interrupts off we would never see a shootdown IPI.
+                crate::arch::x86_64::tlb::service();
                 spin_loop();
+                spins += 1;
+                if spins == 1 << 30 {
+                    report_stuck(self as *const Self as *const u8, core::panic::Location::caller());
+                }
             }
         }
         IrqSpinLockGuard { lock: self, irq_was_enabled }
@@ -96,4 +104,18 @@ impl<T: ?Sized> Drop for IrqSpinLockGuard<'_, T> {
             cpu::enable_interrupts();
         }
     }
+}
+
+/// A lock spun on for a very long time is almost certainly deadlocked:
+/// say where (lock-free, as the console lock may be the one involved).
+#[cold]
+fn report_stuck(lock: *const u8, at: &core::panic::Location<'_>) {
+    use core::fmt::Write;
+    let _ = writeln!(
+        crate::console::serial::PanicWriter,
+        "irqlock: cpu {} stuck on lock {:p} taken at {}",
+        crate::arch::x86_64::percpu::this().index,
+        lock,
+        at
+    );
 }

@@ -20,7 +20,7 @@ See [PLAN.md](PLAN.md) for the stage plan, module layout, and how each C subsyst
 | 7 | Processes, ring 3, SYSCALL/SYSRET, user copies with fixups | ✅ |
 | 8 | VFS + ext2 (AHCI, NVMe), reference shell boots | ✅ |
 | 9 | Pipes, Ctrl+C, credentials, permissions, login | ✅ |
-| 10 | e1000, ARP/DHCP/IPv4/ICMP/UDP/DNS/TCP, sockets, `wget` | ⏳ |
+| 10 | e1000, ARP/DHCP/IPv4/ICMP/UDP/DNS/TCP, sockets, `wget` | ✅ |
 | 11 | xHCI, USB mass storage, USB HID keyboard, USB image | ⏳ |
 | 12 | Framebuffer desktop | ⏳ |
 
@@ -55,6 +55,11 @@ cargo xtask clippy     # lint every crate for its own target
 line and disk bus. A scenario passes when the expected serial output appears and no panic or
 fault is printed. In-kernel tests (`ktest` on the command line) end the VM through
 `isa-debug-exit`. Serial logs are written to `target/xtask/test-<name>.log`.
+
+Network scenarios use QEMU user networking. Guest connections to `10.0.2.100:80` reach a small
+HTTP responder on the host (`target/xtask/httpd.sh`), so these scenarios need no internet access.
+`AETHEROS_INTERNET=1 cargo xtask test net-internet` also fetches `http://example.com/` through
+the host's DNS.
 
 ## Layout
 

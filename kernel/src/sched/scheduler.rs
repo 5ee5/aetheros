@@ -87,6 +87,22 @@ pub(super) fn block_current<T>(me: &Arc<Thread>, guard: IrqSpinLockGuard<'_, T>)
     yield_now();
 }
 
+/// Like [`block_current`], but also wakes at `deadline_ns`.
+pub(super) fn block_current_until<T>(
+    me: &Arc<Thread>,
+    guard: IrqSpinLockGuard<'_, T>,
+    deadline_ns: u64,
+) {
+    {
+        let mut rq = RQ.lock();
+        me.set_state(State::Blocked);
+        me.sleep_until.store(deadline_ns, Ordering::Relaxed);
+        rq.sleepers.push(me.clone());
+    }
+    drop(guard);
+    yield_now();
+}
+
 /// Sleeps the current thread until `deadline_ns` or until it is killed.
 pub(super) fn sleep_until(me: &Arc<Thread>, deadline_ns: u64) {
     {

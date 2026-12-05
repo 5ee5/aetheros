@@ -16,6 +16,36 @@ fn crash(name: &'static str, cmdline: &'static str, steps: Vec<crate::scenario::
 }
 
 pub fn all() -> Vec<Scenario> {
+    let mut v = local();
+    // The real internet through QEMU's NAT and the host's DNS. Opt-in
+    // (AETHEROS_INTERNET=1): example.com asks not to be used for automated
+    // monitoring, and CI should not depend on the outside world.
+    if std::env::var_os("AETHEROS_INTERNET").is_some() && online() {
+        v.push(Scenario {
+            net: true,
+            steps: vec![
+                Expect(r"/ # ", 30),
+                Send("wget http://example.com/"),
+                Expect(r"^Connecting to \d+\.\d+\.\d+\.\d+:80\.\.\.$", 20),
+                Expect(r"<title>Example Domain</title>", 30),
+                Expect(r"</html>", 30),
+                Send("echo WGET_DONE"),
+                Expect(r"^WGET_DONE$", 10),
+            ],
+            exit: None,
+            forbid: vec![r"command not found", r"user fault", r"wget: "],
+            ..Scenario::new("net-internet", "test init=/bin/shell")
+        });
+    }
+    v
+}
+
+fn online() -> bool {
+    use std::net::ToSocketAddrs;
+    ("example.com", 80).to_socket_addrs().is_ok_and(|mut a| a.next().is_some())
+}
+
+fn local() -> Vec<Scenario> {
     vec![
         // Stage 1: loader hands over, kernel prints to serial + framebuffer.
         Scenario {
@@ -314,6 +344,48 @@ pub fn all() -> Vec<Scenario> {
                 Expect(r"^ktest: \d+ run, 0 failed$", 60),
             ],
             ..Scenario::new("ktest-1cpu", "ktest")
+        },
+        // Stage 10: networking. DHCP from QEMU's user-mode network, then
+        // the in-kernel checks, and the reference wget against the host-side
+        // responder at 10.0.2.100 (see qemu.rs): a short reply and a 100 KB
+        // one through a pipe.
+        Scenario {
+            net: true,
+            steps: vec![
+                Expect(r"^e1000: .* mac 52:54:00:12:34:56$", 30),
+                Expect(
+                    r"^net: dhcp lease 10\.0\.2\.15 netmask 255\.255\.255\.0 gateway 10\.0\.2\.2 dns 10\.0\.2\.3$",
+                    30,
+                ),
+                Expect(r"^ktest: \d+ run, 0 failed$", 60),
+            ],
+            ..Scenario::new("ktest-net", "ktest")
+        },
+        Scenario {
+            net: true,
+            steps: vec![
+                Expect(r"^net: dhcp lease 10\.0\.2\.15 ", 30),
+                Expect(r"/ # ", 30),
+                Send("wget http://10.0.2.100/hello"),
+                Expect(r"^Resolving 10\.0\.2\.100\.\.\.$", 5),
+                Expect(r"^Connecting to 10\.0\.2\.100:80\.\.\.$", 5),
+                Expect(r"^aether-net-ok /hello$", 10),
+                Send("wget http://10.0.2.100/big | wc"),
+                Expect(r"^\s*6002\s+6005\s+102055\s*$", 30),
+                // A name nobody can resolve (QEMU forwards DNS to the host;
+                // offline, the query just times out): reported, not hung.
+                Send("wget http://no-such-host.invalid/"),
+                Expect(r"^wget: could not resolve 'no-such-host\.invalid'$", 20),
+                Send("echo NET_DONE"),
+                Expect(r"^NET_DONE$", 10),
+            ],
+            exit: None,
+            forbid: vec![
+                r"command not found",
+                r"user fault",
+                r"wget: (socket|connect|could not send)",
+            ],
+            ..Scenario::new("net", "test init=/bin/shell")
         },
         Scenario {
             smp: 8,

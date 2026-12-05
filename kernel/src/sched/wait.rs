@@ -52,6 +52,46 @@ impl WaitQueue {
         if interrupted { Err(Interrupted) } else { Ok(()) }
     }
 
+    /// Blocks until `cond()` is true (`Ok(true)`), the clock passes
+    /// `deadline_ns` (`Ok(false)`), or the thread is killed.
+    pub fn wait_until_deadline(
+        &self,
+        deadline_ns: u64,
+        mut cond: impl FnMut() -> bool,
+    ) -> Result<bool, Interrupted> {
+        let me = super::current();
+        loop {
+            let mut q = self.waiters.lock();
+            let done = if cond() {
+                Some(Ok(true))
+            } else if me.kill_pending() {
+                Some(Err(Interrupted))
+            } else if crate::arch::x86_64::time::now_ns() >= deadline_ns {
+                Some(Ok(false))
+            } else {
+                None
+            };
+            // Woken by the clock or a kill rather than by `wake_*`, we may
+            // still be queued: leave no stale entry behind.
+            q.retain(|t| !Arc::ptr_eq(t, &me));
+            if let Some(r) = done {
+                return r;
+            }
+            q.push_back(me.clone());
+            scheduler::block_current_until(&me, q, deadline_ns);
+        }
+    }
+
+    /// [`wait_until_deadline`](Self::wait_until_deadline) with a relative
+    /// timeout.
+    pub fn wait_timeout_ms(
+        &self,
+        ms: u64,
+        cond: impl FnMut() -> bool,
+    ) -> Result<bool, Interrupted> {
+        self.wait_until_deadline(crate::arch::x86_64::time::now_ns() + ms * 1_000_000, cond)
+    }
+
     pub fn wake_one(&self) {
         let t = self.waiters.lock().pop_front();
         if let Some(t) = t {

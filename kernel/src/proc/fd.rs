@@ -6,6 +6,7 @@ use alloc::sync::Arc;
 
 use super::pipe::{ReadEnd, WriteEnd};
 use crate::fs::vfs::OpenFile;
+use crate::net::socket::Socket;
 
 pub const MAX_FDS: usize = 32;
 
@@ -14,6 +15,7 @@ pub enum Fd {
     File(Arc<OpenFile>),
     PipeRead(Arc<ReadEnd>),
     PipeWrite(Arc<WriteEnd>),
+    Socket(Arc<Socket>),
 }
 
 pub struct FdTable {

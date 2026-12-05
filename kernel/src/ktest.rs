@@ -38,6 +38,11 @@ macro_rules! check {
     ($cond:expr) => {
         $crate::ktest::record($cond, stringify!($cond), file!(), line!())
     };
+    ($cond:expr, $($msg:tt)+) => {
+        if !$crate::ktest::record($cond, stringify!($cond), file!(), line!()) {
+            $crate::kprintln!("ktest:   {}", format_args!($($msg)+));
+        }
+    };
 }
 
 /// `check!(a == b)` that also prints both values on failure.
@@ -48,6 +53,15 @@ macro_rules! check_eq {
             (a, b) => {
                 if !$crate::ktest::record(a == b, stringify!($a == $b), file!(), line!()) {
                     $crate::kprintln!("ktest:   left = {:?}, right = {:?}", a, b);
+                }
+            }
+        }
+    };
+    ($a:expr, $b:expr, $($msg:tt)+) => {
+        match (&$a, &$b) {
+            (a, b) => {
+                if !$crate::ktest::record(a == b, stringify!($a == $b), file!(), line!()) {
+                    $crate::kprintln!("ktest:   left = {:?}, right = {:?}: {}", a, b, format_args!($($msg)+));
                 }
             }
         }

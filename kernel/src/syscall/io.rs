@@ -52,6 +52,11 @@ pub fn write(fd: u64, buf: u64, len: u64) -> SysResult {
             },
             // Killed while blocked on a full pipe: report what got through.
             Some(Fd::PipeWrite(p)) => p.write(&kbuf[..n]).unwrap_or(0),
+            Some(Fd::Socket(s)) => match s.send(&kbuf[..n]) {
+                Ok(w) => w,
+                Err(_) if done > 0 => return Ok(done as i64),
+                Err(_) => return Err(Errno::EPERM),
+            },
             Some(Fd::PipeRead(_)) => unreachable!(),
         };
         done += wrote as u64;
@@ -120,6 +125,7 @@ pub fn read(fd: u64, buf: u64, len: u64) -> SysResult {
             uaccess::copy_to_user(buf, &kbuf[..n])?;
             Ok(n as i64)
         }
+        Some(Fd::Socket(s)) => super::net::recv_into(&s, buf, len),
         Some(Fd::File(f)) => {
             if !f.readable {
                 return Err(Errno::EBADF);

@@ -16,6 +16,7 @@ mod drivers;
 mod fs;
 mod ktest;
 mod mem;
+mod net;
 mod panic;
 mod proc;
 mod sched;
@@ -98,6 +99,7 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     drivers::ahci::init();
     drivers::nvme::init();
     fs::mount_root();
+    net::init();
 
     info!("kernel: initialization complete");
 

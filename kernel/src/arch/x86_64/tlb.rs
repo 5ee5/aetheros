@@ -33,8 +33,13 @@ fn flush_local(addr: u64) {
     }
 }
 
-/// Handles an outstanding request for this CPU, if any.
-fn service() {
+/// Handles an outstanding request for this CPU, if any. Anything that
+/// spins with interrupts disabled must call this, or a shootdown started
+/// elsewhere waits for it forever.
+pub fn service() {
+    if !percpu::installed() {
+        return;
+    }
     let me = &SEEN[percpu::this().index as usize];
     let g = GENERATION.load(Ordering::Acquire);
     if me.load(Ordering::Relaxed) < g {

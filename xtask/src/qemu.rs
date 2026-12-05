@@ -72,7 +72,12 @@ impl Machine<'_> {
             c.args(["-device", "usb-kbd,bus=xhci.0"]);
         }
         if self.net {
-            c.args(["-netdev", "user,id=n0", "-device", "e1000,netdev=n0"]);
+            // Connections to 10.0.2.100:80 reach a tiny HTTP responder on
+            // the host (one shell per connection), so network tests need no
+            // internet access.
+            let httpd = write_httpd()?;
+            let netdev = format!("user,id=n0,guestfwd=tcp:10.0.2.100:80-cmd:{}", httpd.display());
+            c.args(["-netdev", &netdev, "-device", "e1000,netdev=n0"]);
         } else {
             c.args(["-nic", "none"]);
         }
@@ -90,4 +95,34 @@ impl Machine<'_> {
         c.args(&self.extra);
         Ok(c)
     }
+}
+
+/// The test HTTP responder: `GET /big` returns 6000 lines of
+/// "0123456789abcdef", any other path "aether-net-ok <path>".
+const HTTPD: &str = r#"#!/bin/sh
+read -r method path proto || exit 0
+while IFS= read -r line; do
+    line=$(printf '%s' "$line" | tr -d '\r')
+    [ -z "$line" ] && break
+done
+case "$path" in
+/big)
+    printf 'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n'
+    yes 0123456789abcdef | head -n 6000
+    ;;
+*)
+    printf 'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\naether-net-ok %s\n' "$path"
+    ;;
+esac
+"#;
+
+fn write_httpd() -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = crate::build::out_dir()?.join("httpd.sh");
+    if path.to_string_lossy().contains([',', ' ']) {
+        bail!("the build directory path must not contain ',' or ' ' (QEMU option syntax)");
+    }
+    std::fs::write(&path, HTTPD)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(path)
 }
