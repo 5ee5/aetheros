@@ -21,7 +21,7 @@ See [PLAN.md](PLAN.md) for the stage plan, module layout, and how each C subsyst
 | 8 | VFS + ext2 (AHCI, NVMe), reference shell boots | ✅ |
 | 9 | Pipes, Ctrl+C, credentials, permissions, login | ✅ |
 | 10 | e1000, ARP/DHCP/IPv4/ICMP/UDP/DNS/TCP, sockets, `wget` | ✅ |
-| 11 | xHCI, USB mass storage, USB HID keyboard, USB image | ⏳ |
+| 11 | xHCI, USB mass storage, USB HID keyboard, USB image | ✅ |
 | 12 | Framebuffer desktop | ⏳ |
 
 ## Memory layout
@@ -46,6 +46,7 @@ git clone https://github.com/5ee5/AetherOS reference   # spec + C userland (read
 cargo xtask build      # loader (.efi) + kernel (ELF)
 cargo xtask disk       # target/xtask/aetheros.img: GPT: ESP + ext2 root with the reference userland
 cargo xtask run        # boot in QEMU; serial on stdio  (--nvme, --usb, --smp N, --headless)
+cargo xtask usb        # bootable image for a USB stick (target/xtask/usb.img; dd it yourself)
 cargo xtask test       # non-interactive smoke tests over serial
 cargo xtask userland   # build the reference C userland into target/user
 cargo xtask clippy     # lint every crate for its own target

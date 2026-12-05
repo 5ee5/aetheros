@@ -25,6 +25,8 @@ commands:
   disk                  build target/xtask/aetheros.img (GPT: ESP + root)
   run [--cmdline S] [--nvme|--usb] [--smp N] [--headless] [--net]
                         build, make an image and boot it in QEMU
+  usb [--out PATH] [--cmdline S]
+                        write a bootable image for a USB stick (target/xtask/usb.img)
   test [NAME...]        run the serial smoke-test scenarios (all by default)
   userland              build the reference C userland into target/user
   clippy                run clippy on every crate for its own target (warnings are errors)
@@ -51,6 +53,7 @@ fn real_main() -> Result<()> {
         "build" => build::build_all().map(|_| ()),
         "disk" => disk(rest).map(|p| println!("{}", p.display())),
         "run" => run(rest),
+        "usb" => usb(rest),
         "test" => test(rest),
         "clippy" => build::clippy(),
         "userland" => userland::build().map(|u| println!("{}", u.dir.display())),
@@ -84,6 +87,26 @@ fn disk(args: &[String]) -> Result<PathBuf> {
     let root = root_image()?;
     image::build_disk(&out, &files, &cmdline, root.as_deref())?;
     Ok(out)
+}
+
+/// A normal-boot image (login on the console) for real hardware. It is not
+/// written to any device: that is left to the user, with a printed hint.
+fn usb(args: &[String]) -> Result<()> {
+    let files = build::build_all()?;
+    let cmdline = opt_value(args, "--cmdline").unwrap_or_default();
+    let out = match opt_value(args, "--out") {
+        Some(p) => PathBuf::from(p),
+        None => build::out_dir()?.join("usb.img"),
+    };
+    let Some(root) = root_image()? else {
+        bail!("a USB image needs the root file system (see the warning above)");
+    };
+    image::build_disk(&out, &files, &cmdline, Some(&root))?;
+    let size = std::fs::metadata(&out)?.len();
+    println!("{} ({} MiB)", out.display(), size >> 20);
+    println!("write it to a stick (this erases the stick):");
+    println!("  sudo dd if={} of=/dev/sdX bs=4M conv=fsync status=progress", out.display());
+    Ok(())
 }
 
 fn run(args: &[String]) -> Result<()> {

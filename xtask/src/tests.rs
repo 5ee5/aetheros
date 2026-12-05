@@ -387,6 +387,50 @@ fn local() -> Vec<Scenario> {
             ],
             ..Scenario::new("net", "test init=/bin/shell")
         },
+        // Stage 11: root on a USB stick behind xHCI, typing on a USB
+        // keyboard (QEMU sends monitor keystrokes to the newest keyboard).
+        Scenario {
+            bus: DiskBus::Usb,
+            usb_keyboard: true,
+            steps: vec![
+                Expect(r"^xhci: ", 30),
+                Expect(r"^usb-msc: usb0 on slot \d+, \d+ sectors$", 30),
+                Expect(r"^usb-hid: keyboard ready$", 30),
+                Expect(r"^vfs: mounted ext2 root on usb partition 1 ", 30),
+                Expect(r"/ # ", 30),
+                Monitor("sendkey e"),
+                Monitor("sendkey c"),
+                Monitor("sendkey h"),
+                Monitor("sendkey o"),
+                Monitor("sendkey spc"),
+                Monitor("sendkey u"),
+                Monitor("sendkey shift-s"),
+                Monitor("sendkey b"),
+                Monitor("sendkey shift-1"),
+                Monitor("sendkey ret"),
+                Expect(r"^uSb!$", 10),
+                Send("sleep 100"),
+                Monitor("sendkey ctrl-c"),
+                Expect(r"\^C", 10),
+                Send("echo hello > /usb.txt"),
+                Send("cat /usb.txt"),
+                Expect(r"^hello$", 10),
+                Send("rm /usb.txt"),
+                Send("ls /bin"),
+                Expect(r"^wget$", 10),
+            ],
+            exit: None,
+            forbid: vec![r"command not found", r"user fault", r"xhci: .*failed"],
+            ..Scenario::new("usb", "test init=/bin/shell")
+        },
+        Scenario {
+            bus: DiskBus::Usb,
+            steps: vec![
+                Expect(r"^vfs: mounted ext2 root on usb partition 1 ", 30),
+                Expect(r"^ktest: \d+ run, 0 failed$", 120),
+            ],
+            ..Scenario::new("ktest-usb", "ktest")
+        },
         Scenario {
             smp: 8,
             steps: vec![

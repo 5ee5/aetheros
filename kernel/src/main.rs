@@ -96,6 +96,7 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     drivers::ps2kbd::init();
     console::serial::enable_rx_interrupt();
     arch::x86_64::cpu::enable_interrupts();
+    drivers::usb::init();
     drivers::ahci::init();
     drivers::nvme::init();
     fs::mount_root();

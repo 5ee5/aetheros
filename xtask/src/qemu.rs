@@ -58,6 +58,10 @@ impl Machine<'_> {
         c.args(["-no-reboot", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
         let img = format!("id=disk0,if=none,format=raw,file={}", self.image.display());
         c.args(["-drive", &img]);
+        // The controller must exist before devices name its bus.
+        if self.bus == DiskBus::Usb || self.usb_keyboard {
+            c.args(["-device", "qemu-xhci,id=xhci"]);
+        }
         match self.bus {
             DiskBus::Ahci => {
                 c.args(["-device", "ich9-ahci,id=ahci", "-device", "ide-hd,bus=ahci.0,drive=disk0"])
@@ -65,9 +69,6 @@ impl Machine<'_> {
             DiskBus::Nvme => c.args(["-device", "nvme,serial=aetheros0,drive=disk0"]),
             DiskBus::Usb => c.args(["-device", "usb-storage,bus=xhci.0,drive=disk0,bootindex=0"]),
         };
-        if self.bus == DiskBus::Usb || self.usb_keyboard {
-            c.args(["-device", "qemu-xhci,id=xhci"]);
-        }
         if self.usb_keyboard {
             c.args(["-device", "usb-kbd,bus=xhci.0"]);
         }
