@@ -15,6 +15,8 @@ use crate::qemu::{DiskBus, Machine};
 
 /// QEMU exit status for `isa-debug-exit` value 0x10 (kernel says success).
 pub const EXIT_SUCCESS: i32 = 33;
+/// QEMU exit status for `isa-debug-exit` value 0x11 (kernel reports failure).
+pub const EXIT_FAILURE: i32 = 35;
 
 #[allow(dead_code)] // Send/SendRaw drive the interactive scenarios of later stages.
 pub enum Step {

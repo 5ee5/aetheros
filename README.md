@@ -12,7 +12,7 @@ See [PLAN.md](PLAN.md) for the stage plan, module layout, and how each C subsyst
 | Stage | Area | State |
 |---|---|---|
 | 1 | UEFI loader → higher-half kernel, BootInfo, serial + framebuffer console | ✅ |
-| 2 | GDT/TSS/IDT, exceptions, double-fault IST, panic backtraces | ⏳ |
+| 2 | GDT/TSS/IDT, exceptions, double-fault IST, panic backtraces | ✅ |
 | 3 | PMM, VMM, kernel heap, guard page | ⏳ |
 | 4 | ACPI/MADT, LAPIC/IOAPIC, APIC timer, PS/2 keyboard | ⏳ |
 | 5 | Threads, preemptive scheduler, spinlocks, mutexes | ⏳ |

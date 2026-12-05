@@ -7,6 +7,7 @@
 mod arch;
 mod boot;
 mod console;
+mod crashtest;
 mod ktest;
 mod mem;
 mod panic;
@@ -20,12 +21,8 @@ use arch::x86_64::qemu;
 
 const BOOT_STACK_SIZE: usize = 64 * 1024;
 
-/// Boot stack. The lowest page is a guard page; it is unmapped once the VMM
-/// is up (stage 3).
-#[repr(C, align(4096))]
-struct BootStack([u8; 4096 + BOOT_STACK_SIZE]);
-
-static mut BOOT_STACK: BootStack = BootStack([0; 4096 + BOOT_STACK_SIZE]);
+/// Boot stack; its lowest page is an (unmapped) guard page.
+static BOOT_STACK: arch::x86_64::GuardedStack<BOOT_STACK_SIZE> = arch::x86_64::GuardedStack::new();
 
 /// Kernel entry. The loader jumps here with RDI = direct-map address of the
 /// BootInfo, interrupts in whatever state firmware left them, on the firmware
@@ -41,7 +38,7 @@ unsafe extern "sysv64" fn _start(_boot_info: *const BootInfo) -> ! {
         "call {main}",
         "ud2",
         stack = sym BOOT_STACK,
-        size = const 4096 + BOOT_STACK_SIZE,
+        size = const 4096 + BOOT_STACK_SIZE, // guard page + stack
         main = sym kernel_main,
     )
 }
@@ -56,6 +53,14 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     boot::init(unsafe { &*boot_info });
     print_boot_summary();
 
+    arch::x86_64::init_bsp();
+    mem::early::drop_identity_map();
+    let boot_guard = BOOT_STACK.guard_page();
+    for guard in arch::x86_64::bsp_guard_pages().into_iter().chain([boot_guard]) {
+        mem::early::unmap_kernel_page(guard);
+    }
+    info!("cpu: GDT, TSS and IDT loaded; identity map dropped");
+
     let bi = boot::info();
     match console::fb::init(&bi.framebuffer) {
         Some((w, h)) => info!("fb: {w}x{h}"),
@@ -64,6 +69,9 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
     info!("kernel: initialization complete");
 
+    if let Some(which) = boot::cmdline_value("crash") {
+        crashtest::run(which);
+    }
     if boot::cmdline_flag("ktest") {
         ktest::run_all();
     }
