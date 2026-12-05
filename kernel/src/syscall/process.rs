@@ -8,6 +8,7 @@ use super::io::PATH_MAX;
 use super::{Errno, SysResult};
 use crate::fs::vfs::{self, Ctx};
 use crate::mem::uaccess;
+use crate::proc::fd::Fd;
 use crate::proc::{self, Prepared, cred};
 
 /// Largest executable spawn will load.
@@ -76,11 +77,53 @@ fn spawn_common(path: u64, argv: u64) -> Result<Prepared, i64> {
     prepare_path(&Ctx::current(), &path, &args)
 }
 
-pub fn spawn(path: u64, argv: u64, _stdin: u64, _stdout: u64) -> SysResult {
-    match spawn_common(path, argv) {
-        Ok(p) => Ok(p.start().pid as i64),
-        Err(e) => Ok(e),
+/// spawn(path, argv, stdin_fd, stdout_fd): a pipe read end at `stdin_fd`
+/// becomes the child's fd 0, a pipe write end at `stdout_fd` its fd 1
+/// (only pipe ends are inherited, as in the reference; -1 = none).
+pub fn spawn(path: u64, argv: u64, stdin_fd: u64, stdout_fd: u64) -> SysResult {
+    let p = match spawn_common(path, argv) {
+        Ok(p) => p,
+        Err(e) => return Ok(e),
+    };
+    if let Some(me) = proc::current() {
+        let parent = me.fds.lock();
+        let mut child = p.process.fds.lock();
+        if let Some(Fd::PipeRead(r)) =
+            (stdin_fd as i64 >= 0).then(|| parent.get(stdin_fd)).flatten()
+        {
+            child.set(0, Fd::PipeRead(r));
+        }
+        if let Some(Fd::PipeWrite(w)) =
+            (stdout_fd as i64 >= 0).then(|| parent.get(stdout_fd)).flatten()
+        {
+            child.set(1, Fd::PipeWrite(w));
+        }
     }
+    Ok(p.start().pid as i64)
+}
+
+pub fn pipe(fds_out: u64) -> SysResult {
+    if !uaccess::range_ok(fds_out, 8) {
+        return Err(Errno::EFAULT);
+    }
+    let me = proc::current().ok_or(Errno::EBADF)?;
+    let (r, w) = proc::pipe::new();
+    let (rfd, wfd) = {
+        let mut t = me.fds.lock();
+        let Some(rfd) = t.alloc(Fd::PipeRead(r)) else { return Err(Errno::EMFILE) };
+        let Some(wfd) = t.alloc(Fd::PipeWrite(w)) else {
+            t.take(rfd as u64);
+            return Err(Errno::EMFILE);
+        };
+        (rfd, wfd)
+    };
+    if uaccess::write_user(fds_out, &[rfd as i32, wfd as i32]).is_err() {
+        let mut t = me.fds.lock();
+        t.take(rfd as u64);
+        t.take(wfd as u64);
+        return Err(Errno::EFAULT);
+    }
+    Ok(0)
 }
 
 pub fn spawn_as(path: u64, argv: u64, uid: u64, gid: u64) -> SysResult {
@@ -119,7 +162,7 @@ pub fn kill(pid: u64) -> SysResult {
     if !mine.is_root() && mine.uid != victim.cred.lock().uid {
         return Ok(-1);
     }
-    victim.kill();
+    victim.kill(proc::Signal::Kill);
     Ok(0)
 }
 

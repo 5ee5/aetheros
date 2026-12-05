@@ -48,7 +48,7 @@ pub fn smoke() {
     // next timer interrupt.
     if let Some(p) = embedded("usertest").and_then(|i| proc::spawn(i, &["usertest", "spin"]).ok()) {
         crate::sched::sleep_ms(100).unwrap();
-        p.kill();
+        p.kill(proc::Signal::Kill);
         log::info!("init: `usertest spin` killed, status {}", proc::wait_kernel(&p));
     }
 

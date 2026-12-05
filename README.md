@@ -19,7 +19,7 @@ See [PLAN.md](PLAN.md) for the stage plan, module layout, and how each C subsyst
 | 6 | SMP bring-up, per-CPU data, idle threads | ✅ |
 | 7 | Processes, ring 3, SYSCALL/SYSRET, user copies with fixups | ✅ |
 | 8 | VFS + ext2 (AHCI, NVMe), reference shell boots | ✅ |
-| 9 | Pipes, Ctrl+C, credentials, permissions, login | ⏳ |
+| 9 | Pipes, Ctrl+C, credentials, permissions, login | ✅ |
 | 10 | e1000, ARP/DHCP/IPv4/ICMP/UDP/DNS/TCP, sockets, `wget` | ⏳ |
 | 11 | xHCI, USB mass storage, USB HID keyboard, USB image | ⏳ |
 | 12 | Framebuffer desktop | ⏳ |

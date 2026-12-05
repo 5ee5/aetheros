@@ -28,10 +28,10 @@ pub fn write(fd: u64, buf: u64, len: u64) -> SysResult {
     if sink.is_none() && fd != 1 && fd != 2 {
         return Err(Errno::EBADF);
     }
-    if let Some(Fd::File(f)) = &sink
-        && !f.writable
-    {
-        return Err(Errno::EBADF);
+    match &sink {
+        Some(Fd::File(f)) if !f.writable => return Err(Errno::EBADF),
+        Some(Fd::PipeRead(_)) => return Err(Errno::EBADF),
+        _ => {}
     }
     let mut done = 0u64;
     let mut kbuf = [0u8; CHUNK];
@@ -50,6 +50,9 @@ pub fn write(fd: u64, buf: u64, len: u64) -> SysResult {
                 Err(_) if done > 0 => return Ok(done as i64),
                 Err(_) => return Err(Errno::ENOSPC),
             },
+            // Killed while blocked on a full pipe: report what got through.
+            Some(Fd::PipeWrite(p)) => p.write(&kbuf[..n]).unwrap_or(0),
+            Some(Fd::PipeRead(_)) => unreachable!(),
         };
         done += wrote as u64;
         if wrote < n {
@@ -62,6 +65,19 @@ pub fn write(fd: u64, buf: u64, len: u64) -> SysResult {
 /// Line-based console read: returns at a newline (`\r` becomes `\n`),
 /// when `len` bytes are in, or 0 on Ctrl+D at the start of a line.
 fn read_console(buf: u64, len: usize) -> SysResult {
+    // While we read, Ctrl+C is input for us, not a kill for our parent.
+    let me = proc::current();
+    if let Some(p) = &me {
+        p.in_console_read.store(true, core::sync::atomic::Ordering::Release);
+    }
+    let r = read_console_line(buf, len);
+    if let Some(p) = &me {
+        p.in_console_read.store(false, core::sync::atomic::Ordering::Release);
+    }
+    r
+}
+
+fn read_console_line(buf: u64, len: usize) -> SysResult {
     let len = len.min(CHUNK);
     let mut line = alloc::vec::Vec::with_capacity(len);
     while line.len() < len {
@@ -96,7 +112,14 @@ pub fn read(fd: u64, buf: u64, len: u64) -> SysResult {
     }
     match lookup_fd(fd) {
         None if fd == 0 => read_console(buf, len as usize),
-        None => Err(Errno::EBADF),
+        None | Some(Fd::PipeWrite(_)) => Err(Errno::EBADF),
+        Some(Fd::PipeRead(p)) => {
+            let mut kbuf = [0u8; CHUNK];
+            let part = (len as usize).min(CHUNK);
+            let n = p.read(&mut kbuf[..part]).map_err(|_| Errno::EINTR)?;
+            uaccess::copy_to_user(buf, &kbuf[..n])?;
+            Ok(n as i64)
+        }
         Some(Fd::File(f)) => {
             if !f.readable {
                 return Err(Errno::EBADF);

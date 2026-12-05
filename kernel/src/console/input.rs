@@ -31,6 +31,20 @@ pub fn push(bytes: &[u8]) {
     }
     drop(r);
     READERS.wake_all();
+    if bytes.contains(&0x03) {
+        crate::proc::console_interrupt();
+    }
+}
+
+/// Removes the next byte only if it is `b`.
+pub fn pop_if(b: u8) -> bool {
+    let mut r = RING.lock();
+    if r.len == 0 || r.buf[r.head] != b {
+        return false;
+    }
+    r.head = (r.head + 1) % SIZE;
+    r.len -= 1;
+    true
 }
 
 /// Takes the next byte, sleeping until one arrives. `Err` if the calling

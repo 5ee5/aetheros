@@ -11,6 +11,7 @@
 pub mod cred;
 pub mod elf;
 pub mod fd;
+pub mod pipe;
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -52,6 +53,29 @@ pub struct Process {
     exited: AtomicBool,
     status: AtomicI32,
     exit_wq: WaitQueue,
+    /// Blocked in waitpid / reading the console: such a process is not the
+    /// console's foreground job, so Ctrl+C is not meant for it.
+    pub in_waitpid: AtomicBool,
+    pub in_console_read: AtomicBool,
+}
+
+/// Why a process is asked to die. Both end it with status 130 (the
+/// reference's 128 + SIGINT); there is no user-visible signal API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    /// Ctrl+C from the console.
+    Int,
+    /// kill(2).
+    Kill,
+}
+
+/// Woken whenever a process exits or Ctrl+C arrives: every `waitpid`
+/// waits here.
+static CHILD_EVENTS: WaitQueue = WaitQueue::new();
+
+/// Called by the console input path when a Ctrl+C byte arrives.
+pub fn console_interrupt() {
+    CHILD_EVENTS.wake_all();
 }
 
 impl Process {
@@ -71,10 +95,17 @@ impl Process {
 
     /// Asks the process to die. It goes at its next return to user mode
     /// (or from an interruptible wait).
-    pub fn kill(&self) {
+    pub fn kill(&self, sig: Signal) {
+        log::debug!("proc: pid {} gets {sig:?}", self.pid);
         if let Some(t) = self.thread.lock().upgrade() {
             t.kill();
         }
+    }
+
+    /// The console's foreground job: neither waiting for a child nor
+    /// reading the console itself.
+    fn is_foreground(&self) -> bool {
+        !self.in_waitpid.load(Ordering::Acquire) && !self.in_console_read.load(Ordering::Acquire)
     }
 
     fn root(&self) -> u64 {
@@ -202,6 +233,8 @@ pub fn prepare(image: &[u8], argv: &[&str], name: Option<&str>) -> Result<Prepar
         exited: AtomicBool::new(false),
         status: AtomicI32::new(0),
         exit_wq: WaitQueue::new(),
+        in_waitpid: AtomicBool::new(false),
+        in_console_read: AtomicBool::new(false),
     });
     let thread =
         Thread::new_user(&name, proc.clone(), proc.root(), entry, sp).ok_or(Errno::ENOMEM)?;
@@ -219,6 +252,7 @@ pub fn exit(status: i32) -> ! {
     me.status.store(status, Ordering::Relaxed);
     me.exited.store(true, Ordering::Release);
     me.exit_wq.wake_all();
+    CHILD_EVENTS.wake_all();
     let mut freed = Vec::new();
     {
         let mut table = TABLE.lock();
@@ -246,7 +280,9 @@ pub fn exit(status: i32) -> ! {
     sched::exit()
 }
 
-/// `waitpid`: collects the exit status of a child.
+/// `waitpid`: collects the exit status of a child. While it waits, a
+/// Ctrl+C on the console kills the child if the child is the foreground
+/// job (the reference's rule), and "^C" is echoed.
 pub fn waitpid(pid: u32, nohang: bool) -> Result<Option<i32>, Errno> {
     let me = current().ok_or(Errno::ECHILD)?;
     let target = find(pid).ok_or(Errno::ECHILD)?;
@@ -256,7 +292,24 @@ pub fn waitpid(pid: u32, nohang: bool) -> Result<Option<i32>, Errno> {
     if nohang && !target.has_exited() {
         return Ok(None);
     }
-    let status = target.wait().map_err(|_| Errno::EINTR)?;
+    me.in_waitpid.store(true, Ordering::Release);
+    let ctrl_c = || target.is_foreground() && crate::console::input::peek() == Some(0x03);
+    let result = loop {
+        let woke = CHILD_EVENTS.wait_until_interruptible(|| target.has_exited() || ctrl_c());
+        if woke.is_err() {
+            break Err(Errno::EINTR);
+        }
+        if target.has_exited() {
+            break Ok(());
+        }
+        if ctrl_c() && crate::console::input::pop_if(0x03) {
+            target.kill(Signal::Int);
+            crate::console::write_bytes(b"^C\n");
+        }
+    };
+    me.in_waitpid.store(false, Ordering::Release);
+    result?;
+    let status = target.status.load(Ordering::Relaxed);
     let removed = TABLE.lock().remove(&pid);
     drop(removed);
     Ok(Some(status))

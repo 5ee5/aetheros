@@ -106,6 +106,7 @@ pub extern "sysv64" fn dispatch(f: &mut SyscallFrame) {
         nr::OPEN => io::open(a0, a1),
         nr::CLOSE => io::close(a0),
         nr::STAT => fs::stat(a0, a1),
+        nr::PIPE => process::pipe(a0),
         nr::SLEEP_MS => crate::sched::sleep_ms(a0).map(|_| 0).map_err(|_| Errno::EINTR),
         nr::GETPID => Ok(proc::current().map_or(0, |p| p.pid) as i64),
         nr::EXIT => proc::exit((a0 & 0xff) as i32),
