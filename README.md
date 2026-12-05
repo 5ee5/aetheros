@@ -22,7 +22,7 @@ See [PLAN.md](PLAN.md) for the stage plan, module layout, and how each C subsyst
 | 9 | Pipes, Ctrl+C, credentials, permissions, login | ✅ |
 | 10 | e1000, ARP/DHCP/IPv4/ICMP/UDP/DNS/TCP, sockets, `wget` | ✅ |
 | 11 | xHCI, USB mass storage, USB HID keyboard, USB image | ✅ |
-| 12 | Framebuffer desktop | ⏳ |
+| 12 | Framebuffer desktop | ✅ |
 
 ## Memory layout
 
@@ -32,6 +32,17 @@ See [PLAN.md](PLAN.md) for the stage plan, module layout, and how each C subsyst
 | Direct map of physical memory (64 GiB) | `0xffff800000000000` |
 | Kernel heap | `0xffff900000000000` |
 | MMIO window (LAPIC, IOAPIC, ...) | `0xffffa00000000000` |
+
+## Kernel command line
+
+`cargo xtask run --cmdline "..."` (or `\EFI\OS\CMDLINE` on the ESP) takes these flags:
+
+| Flag | Effect |
+|---|---|
+| `init=<path>` | first user program (default `/bin/login`) |
+| `nogui` | keep the text console instead of starting the desktop |
+| `ktest` | run the in-kernel tests, then exit QEMU through `isa-debug-exit` |
+| `test` | test mode: report the outcome to QEMU through `isa-debug-exit` |
 
 ## Building and running
 

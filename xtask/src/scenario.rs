@@ -28,6 +28,96 @@ pub enum Step {
     SendRaw(&'static str),
     /// Run a QEMU monitor command (e.g. `sendkey a` for PS/2 input).
     Monitor(&'static str),
+    /// Pause (e.g. to let the screen change).
+    Wait(u64),
+    /// Take a screenshot and check it.
+    Screen(fn(&Screenshot) -> Result<(), String>),
+    /// Take a screenshot and require that this region (x, y, w, h; negative
+    /// x and y count from the right and bottom) changed since the previous
+    /// one.
+    ScreenChanges(i64, i64, i64, i64),
+}
+
+/// A QEMU `screendump` (PPM) as 0xRRGGBB pixels.
+pub struct Screenshot {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u32>,
+}
+
+impl Screenshot {
+    pub fn at(&self, x: usize, y: usize) -> u32 {
+        self.pixels[y * self.width + x]
+    }
+
+    /// Counts the pixels of `color` in a rectangle.
+    pub fn count(&self, x: usize, y: usize, w: usize, h: usize, color: u32) -> usize {
+        (y..(y + h).min(self.height))
+            .flat_map(|yy| (x..(x + w).min(self.width)).map(move |xx| (xx, yy)))
+            .filter(|&(xx, yy)| self.at(xx, yy) == color)
+            .count()
+    }
+
+    fn region(&self, x: i64, y: i64, w: i64, h: i64) -> Vec<u32> {
+        let x = if x < 0 { self.width as i64 + x } else { x };
+        let y = if y < 0 { self.height as i64 + y } else { y };
+        let mut out = Vec::new();
+        for yy in y.max(0)..(y + h).min(self.height as i64) {
+            for xx in x.max(0)..(x + w).min(self.width as i64) {
+                out.push(self.at(xx as usize, yy as usize));
+            }
+        }
+        out
+    }
+
+    fn parse_ppm(data: &[u8]) -> Result<Self> {
+        // "P6\n<w> <h>\n<max>\n" then RGB bytes.
+        let mut fields = Vec::new();
+        let mut i = 0;
+        while fields.len() < 4 {
+            while i < data.len() && data[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let start = i;
+            while i < data.len() && !data[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if start == i {
+                bail!("truncated PPM header");
+            }
+            fields.push(std::str::from_utf8(&data[start..i])?.to_string());
+        }
+        if fields[0] != "P6" || fields[3] != "255" {
+            bail!("unsupported screendump format {:?}", &fields[..]);
+        }
+        let (width, height): (usize, usize) = (fields[1].parse()?, fields[2].parse()?);
+        let body = &data[i + 1..];
+        if body.len() < width * height * 3 {
+            bail!("truncated PPM body");
+        }
+        let pixels = body.as_chunks::<3>().0[..width * height]
+            .iter()
+            .map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32)
+            .collect();
+        Ok(Self { width, height, pixels })
+    }
+}
+
+fn screendump(sock: &Path, out: &Path) -> Result<Screenshot> {
+    let _ = std::fs::remove_file(out);
+    monitor_command(sock, &format!("screendump {}", out.display()))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(data) = std::fs::read(out)
+            && let Ok(shot) = Screenshot::parse_ppm(&data)
+        {
+            return Ok(shot);
+        }
+        if Instant::now() > deadline {
+            bail!("no screendump appeared at {}", out.display());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 pub struct Scenario {
@@ -127,7 +217,16 @@ fn monitor_command(sock: &Path, cmd: &str) -> Result<()> {
 /// raw serial output.
 pub fn run(s: &Scenario, image: &Path, log_path: &Path, kernel_elf: &Path) -> Result<()> {
     let monitor_path = log_path.with_extension("mon");
-    let wants_monitor = s.steps.iter().any(|st| matches!(st, Step::Monitor(_)));
+    let wants_monitor = s
+        .steps
+        .iter()
+        .any(|st| matches!(st, Step::Monitor(_) | Step::Screen(_) | Step::ScreenChanges(..)));
+    let mut shots = 0;
+    let mut next_shot_path = || {
+        shots += 1;
+        log_path.with_extension(format!("{shots}.ppm"))
+    };
+    let mut last_shot: Option<Screenshot> = None;
     let _ = std::fs::remove_file(&monitor_path);
     let machine = Machine {
         image,
@@ -174,6 +273,30 @@ pub fn run(s: &Scenario, image: &Path, log_path: &Path, kernel_elf: &Path) -> Re
                     stdin.flush()?;
                 }
                 Step::Monitor(cmd) => monitor_command(&monitor_path, cmd)?,
+                Step::Wait(ms) => {
+                    let until = Instant::now() + Duration::from_millis(*ms);
+                    while let Some(left) = until.checked_duration_since(Instant::now()) {
+                        con.pump(left);
+                    }
+                }
+                Step::Screen(check) => {
+                    let shot_path = next_shot_path();
+                    let shot = screendump(&monitor_path, &shot_path)?;
+                    if let Err(e) = check(&shot) {
+                        bail!("screen check failed: {e} (see {})", shot_path.display());
+                    }
+                    last_shot = Some(shot);
+                }
+                Step::ScreenChanges(x, y, w, h) => {
+                    let shot = screendump(&monitor_path, &next_shot_path())?;
+                    let Some(prev) = &last_shot else {
+                        bail!("ScreenChanges needs an earlier screenshot")
+                    };
+                    if prev.region(*x, *y, *w, *h) == shot.region(*x, *y, *w, *h) {
+                        bail!("screen region {x},{y} {w}x{h} did not change");
+                    }
+                    last_shot = Some(shot);
+                }
             }
         }
         match s.exit {

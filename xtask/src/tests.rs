@@ -2,6 +2,7 @@
 //! Every stage keeps all earlier scenarios.
 
 use crate::qemu::DiskBus;
+use crate::scenario::Screenshot;
 use crate::scenario::{EXIT_FAILURE, Scenario, Step::*};
 
 /// A boot that must die with a reported fault (and nothing worse).
@@ -431,6 +432,25 @@ fn local() -> Vec<Scenario> {
             ],
             ..Scenario::new("ktest-usb", "ktest")
         },
+        // Stage 12: the desktop. The screen is checked from QEMU
+        // screendumps: background, taskbar, windows, console text in the log
+        // window, and a clock that ticks.
+        Scenario {
+            steps: vec![
+                Expect(r"^gui: desktop started on \d+x\d+$", 30),
+                Expect(r"/ # ", 30),
+                Send("echo GUI_MARK"),
+                Expect(r"^GUI_MARK$", 10),
+                Wait(500),
+                Screen(desktop_drawn),
+                Wait(1500),
+                // The clock (bottom right of the taskbar).
+                ScreenChanges(-200, -27, 200, 27),
+            ],
+            exit: None,
+            forbid: vec![r"command not found", r"user fault"],
+            ..Scenario::new("desktop", "test init=/bin/shell")
+        },
         Scenario {
             smp: 8,
             steps: vec![
@@ -440,4 +460,29 @@ fn local() -> Vec<Scenario> {
             ..Scenario::new("ktest-8cpu", "ktest")
         },
     ]
+}
+
+/// The desktop as stage 12 draws it (colors from kernel/src/gui).
+fn desktop_drawn(s: &Screenshot) -> Result<(), String> {
+    const BACKGROUND_TOP: u32 = 0x1a1b2e;
+    const TASKBAR: u32 = 0x181825;
+    const ACCENT: u32 = 0x89b4fa;
+    const CLOCK: u32 = 0x89dceb;
+    const TITLE: u32 = 0x3366cc;
+    let (w, h) = (s.width, s.height);
+    let expect = |what: &str, got: u32, want: u32| {
+        if got == want { Ok(()) } else { Err(format!("{what} is {got:06x}, expected {want:06x}")) }
+    };
+    expect("background", s.at(2, 2), BACKGROUND_TOP)?;
+    expect("taskbar edge", s.at(w / 2, h - 28), ACCENT)?;
+    expect("taskbar", s.at(w / 2, h - 3), TASKBAR)?;
+    expect("log window title bar", s.at(14, 14), TITLE)?;
+    let at_least = |what: &str, n: usize, min: usize| {
+        if n >= min { Ok(()) } else { Err(format!("{what}: {n} pixels, expected at least {min}")) }
+    };
+    at_least("taskbar name", s.count(0, h - 27, 120, 27, ACCENT), 50)?;
+    at_least("taskbar clock", s.count(w - 200, h - 27, 200, 27, CLOCK), 50)?;
+    // Console output (kernel log and the shell session) in the log window.
+    at_least("log window text", s.count(12, 32, 600, 300, CLOCK), 500)?;
+    Ok(())
 }

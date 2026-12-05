@@ -14,6 +14,7 @@ mod console;
 mod crashtest;
 mod drivers;
 mod fs;
+mod gui;
 mod ktest;
 mod mem;
 mod net;
@@ -101,6 +102,9 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     drivers::nvme::init();
     fs::mount_root();
     net::init();
+    if !boot::cmdline_flag("nogui") {
+        gui::start();
+    }
 
     info!("kernel: initialization complete");
 

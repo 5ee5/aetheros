@@ -1,5 +1,6 @@
 //! Framebuffer text console (8x16 glyphs) on the GOP linear framebuffer.
 
+use alloc::collections::VecDeque;
 use core::fmt::{self, Write};
 
 use bootinfo::{FramebufferFormat, FramebufferInfo};
@@ -68,6 +69,17 @@ impl Framebuffer {
         }
     }
 
+    pub fn hline(&mut self, x: usize, y: usize, w: usize, rgb: u32) {
+        self.fill_rect(x, y, w, 1, rgb);
+    }
+
+    /// Draws `s` from (x, y) in one line, clipped at the right edge.
+    pub fn draw_str(&mut self, x: usize, y: usize, s: &str, fg: u32, bg: u32) {
+        for (i, c) in s.bytes().enumerate() {
+            self.draw_glyph(x + i * font::WIDTH, y, c, fg, bg);
+        }
+    }
+
     pub fn draw_glyph(&mut self, x: usize, y: usize, c: u8, fg: u32, bg: u32) {
         for (dy, bits) in font::glyph(c).iter().enumerate() {
             for dx in 0..font::WIDTH {
@@ -78,7 +90,7 @@ impl Framebuffer {
     }
 
     /// Scrolls the whole framebuffer up by `rows` pixel rows.
-    fn scroll_up(&mut self, rows: usize, bg: u32) {
+    pub fn scroll_up(&mut self, rows: usize, bg: u32) {
         let keep = self.height - rows;
         // SAFETY: both ranges lie inside the framebuffer; `copy` handles overlap.
         unsafe {
@@ -136,6 +148,40 @@ impl Write for TextConsole {
 
 static CONSOLE: IrqSpinLock<Option<TextConsole>> = IrqSpinLock::new(None);
 
+/// Once the desktop owns the screen, console output collects here for its
+/// log window (bounded: the oldest bytes go first).
+static CAPTURE: IrqSpinLock<Option<VecDeque<u8>>> = IrqSpinLock::new(None);
+const CAPTURE_MAX: usize = 64 * 1024;
+
+struct Capture<'a>(&'a mut VecDeque<u8>);
+
+impl Write for Capture<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let q = &mut *self.0;
+        q.extend(s.bytes());
+        if q.len() > CAPTURE_MAX {
+            let excess = q.len() - CAPTURE_MAX;
+            q.drain(..excess);
+        }
+        Ok(())
+    }
+}
+
+/// Hands the framebuffer to the caller (the desktop): the text console
+/// stops drawing and its output is captured for [`drain_captured`].
+pub fn take() -> Option<Framebuffer> {
+    let console = CONSOLE.lock().take()?;
+    *CAPTURE.lock() = Some(VecDeque::new());
+    Some(console.fb)
+}
+
+/// Moves captured console output into `out`.
+pub fn drain_captured(out: &mut alloc::vec::Vec<u8>) {
+    if let Some(q) = CAPTURE.lock().as_mut() {
+        out.extend(q.drain(..));
+    }
+}
+
 /// Takes over the framebuffer; returns its size.
 pub fn init(info: &FramebufferInfo) -> Option<(usize, usize)> {
     // SAFETY: the loader filled `info` from GOP; the direct map covers it.
@@ -149,11 +195,20 @@ pub fn init(info: &FramebufferInfo) -> Option<(usize, usize)> {
 pub fn write_fmt(args: fmt::Arguments) {
     if let Some(console) = CONSOLE.lock().as_mut() {
         let _ = console.write_fmt(args);
+    } else if let Some(q) = CAPTURE.lock().as_mut() {
+        let _ = Capture(q).write_fmt(args);
     }
 }
 
 pub fn write_bytes(bytes: &[u8]) {
     if let Some(console) = CONSOLE.lock().as_mut() {
         bytes.iter().for_each(|&b| console.put(b));
+    } else if let Some(q) = CAPTURE.lock().as_mut() {
+        // Not UTF-8 necessarily: append the raw bytes.
+        q.extend(bytes);
+        if q.len() > CAPTURE_MAX {
+            let excess = q.len() - CAPTURE_MAX;
+            q.drain(..excess);
+        }
     }
 }
