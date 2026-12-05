@@ -12,4 +12,5 @@ bench = false
 [dependencies]
 bootinfo.workspace = true
 log.workspace = true
+bitflags.workspace = true
 spin.workspace = true

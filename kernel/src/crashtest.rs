@@ -14,6 +14,17 @@ pub fn run(which: &str) {
             unsafe { core::ptr::read_volatile(0x0dea_d000_0000 as *const u64) };
         }
         "panic" => panic!("crashtest panic"),
+        "kstack-guard" => {
+            let stack = crate::mem::kstack::KernelStack::new().expect("kstack");
+            info!("crashtest: writing to guard page {:#x}", stack.guard_page());
+            // SAFETY: deliberately invalid; this is the test.
+            unsafe { stack.guard_page().offset(0xff8).as_mut_ptr::<u64>().write_volatile(1) };
+        }
+        "heap-overrun" => {
+            let v: alloc::vec::Vec<u8> = alloc::vec![0; 8192];
+            // SAFETY: deliberately one page past a large heap allocation.
+            unsafe { v.as_ptr().add(8192).cast_mut().write_volatile(1) };
+        }
         other => log::warn!("crashtest: unknown test {other}"),
     }
 }

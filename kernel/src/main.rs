@@ -4,6 +4,8 @@
 // Subsystem APIs land ahead of their callers during the staged bring-up.
 #![allow(dead_code)]
 
+extern crate alloc;
+
 mod arch;
 mod boot;
 mod console;
@@ -60,6 +62,7 @@ extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
         mem::early::unmap_kernel_page(guard);
     }
     info!("cpu: GDT, TSS and IDT loaded; identity map dropped");
+    mem::init();
 
     let bi = boot::info();
     match console::fb::init(&bi.framebuffer) {

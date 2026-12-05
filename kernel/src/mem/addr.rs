@@ -101,3 +101,57 @@ impl fmt::LowerHex for VirtAddr {
         fmt::LowerHex::fmt(&self.0, f)
     }
 }
+
+/// A 4 KiB-aligned physical page frame.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(transparent)]
+pub struct Frame(PhysAddr);
+
+impl Frame {
+    /// Panics if `addr` is not page aligned.
+    pub fn new(addr: PhysAddr) -> Self {
+        assert!(addr.is_aligned(PAGE_SIZE), "unaligned frame {addr:?}");
+        Self(addr)
+    }
+    pub const fn containing(addr: PhysAddr) -> Self {
+        Self(addr.align_down(PAGE_SIZE))
+    }
+    pub const fn from_index(index: u64) -> Self {
+        Self(PhysAddr::new(index * PAGE_SIZE))
+    }
+    pub const fn addr(self) -> PhysAddr {
+        self.0
+    }
+    pub const fn index(self) -> u64 {
+        self.0.as_u64() / PAGE_SIZE
+    }
+    /// Direct-map pointer to the frame's contents.
+    pub fn as_mut_ptr<T>(self) -> *mut T {
+        self.0.to_virt().as_mut_ptr()
+    }
+}
+
+/// A 4 KiB-aligned virtual page.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(transparent)]
+pub struct Page(VirtAddr);
+
+impl Page {
+    /// Panics if `addr` is not page aligned.
+    pub fn new(addr: VirtAddr) -> Self {
+        assert!(addr.is_aligned(PAGE_SIZE), "unaligned page {addr:?}");
+        Self(addr)
+    }
+    pub const fn containing(addr: VirtAddr) -> Self {
+        Self(addr.align_down(PAGE_SIZE))
+    }
+    pub const fn addr(self) -> VirtAddr {
+        self.0
+    }
+    pub fn next(self) -> Self {
+        Self(self.0.offset(PAGE_SIZE))
+    }
+    pub fn is_user(self) -> bool {
+        self.0.as_u64() < 0x0000_8000_0000_0000
+    }
+}

@@ -21,6 +21,8 @@ pub fn all() -> Vec<Scenario> {
             steps: vec![
                 Expect(r"^aetheros: kernel entered$", 30),
                 Expect(r"^boot: memory map \d+ regions", 5),
+                Expect(r"^pmm: \d+ MiB usable", 5),
+                Expect(r"^vmm: kernel PML4 0x[0-9a-f]+, kernel half pre-allocated", 5),
                 Expect(r"^fb: \d+x\d+$", 5),
                 Expect(r"^kernel: initialization complete$", 10),
             ],
@@ -49,6 +51,23 @@ pub fn all() -> Vec<Scenario> {
             "crash-panic",
             "test crash=panic",
             vec![Expect(r"^kernel panic: crashtest panic$", 30), Expect(r"^backtrace:", 1)],
+        ),
+        // Stage 3: guard pages turn overruns into reported page faults.
+        crash(
+            "crash-kstack-guard",
+            "test crash=kstack-guard",
+            vec![
+                Expect(r"^kernel panic: page fault \(#PF\) in kernel mode$", 30),
+                Expect(r"cr2=0xffff980000000ff8 \(write to non-present page\)", 1),
+            ],
+        ),
+        crash(
+            "crash-heap-overrun",
+            "test crash=heap-overrun",
+            vec![
+                Expect(r"^kernel panic: page fault \(#PF\) in kernel mode$", 30),
+                Expect(r"cr2=0xffff9000[0-9a-f]{8} \(write to non-present page\)", 1),
+            ],
         ),
         // In-kernel unit tests.
         Scenario {

@@ -7,6 +7,7 @@ pub mod interrupts;
 pub mod port;
 pub mod qemu;
 pub mod regs;
+pub mod tlb;
 
 use core::cell::UnsafeCell;
 
