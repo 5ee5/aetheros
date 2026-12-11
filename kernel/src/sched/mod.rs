@@ -71,8 +71,9 @@ static REAPER: WaitQueue = WaitQueue::new();
 static REAPING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Waits (up to a second) until every dead thread has been freed, so
-/// tests that count free frames see a quiet system.
-pub fn quiesce() {
+/// tests that count free frames see a quiet system. Returns false if dead
+/// threads were still waiting for the reaper at the deadline.
+pub fn quiesce() -> bool {
     let deadline = time::now_ms() + 1000;
     let busy = || {
         !scheduler::RQ.lock().zombies.is_empty()
@@ -81,6 +82,7 @@ pub fn quiesce() {
     while busy() && time::now_ms() < deadline {
         let _ = sleep_ms(1);
     }
+    !busy()
 }
 
 pub(crate) fn reaper_wakeup() {

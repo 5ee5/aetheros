@@ -53,6 +53,8 @@ const ENABLE_SLOT: u32 = 9;
 const ADDRESS_DEVICE: u32 = 11;
 const CONFIGURE_ENDPOINT: u32 = 12;
 const EVALUATE_CONTEXT: u32 = 13;
+const RESET_ENDPOINT: u32 = 14;
+const SET_TR_DEQUEUE: u32 = 16;
 const EV_TRANSFER: u32 = 32;
 const EV_COMMAND: u32 = 33;
 
@@ -338,6 +340,30 @@ impl Xhci {
         let trb = self.queue(dev, ep, buf, len)?;
         let c = self.wait(trb, TRANSFER_TIMEOUT_MS).ok_or(TransferError::Timeout)?;
         Self::finish(c, len)
+    }
+
+    /// Recovers endpoint `ep` after a failed transfer. An error halts the
+    /// endpoint, and the controller then ignores the doorbell: Reset
+    /// Endpoint clears the halt, and Set TR Dequeue Pointer moves the
+    /// controller past the failed TRB to where the next one will be queued.
+    /// The caller still clears any halt on the device side.
+    pub fn reset_endpoint(&self, dev: DeviceId, ep: usize) -> Result<(), TransferError> {
+        let (dci, deq) = {
+            let s = self.state.lock();
+            let d = s.devices.get(&dev.slot).ok_or(TransferError::NoDevice)?;
+            let e = d.eps.get(ep).ok_or(TransferError::NoDevice)?;
+            (e.dci, (e.ring.phys() + e.ring.enq as u64 * 16) | e.ring.cycle as u64)
+        };
+        let target = (dci as u32) << 16 | (dev.slot as u32) << 24;
+        // Fails with a context-state error if the endpoint was not halted;
+        // the dequeue pointer is moved either way.
+        let _ = self.command_ok(0, trb_type(RESET_ENDPOINT) | target);
+        let c =
+            self.command(deq, trb_type(SET_TR_DEQUEUE) | target).ok_or(TransferError::Timeout)?;
+        if c.code != CC_SUCCESS {
+            return Err(TransferError::Failed(c.code));
+        }
+        Ok(())
     }
 
     /// Arms an interrupt-IN transfer; collect it with [`Self::interrupt_result`].

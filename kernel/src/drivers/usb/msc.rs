@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 use super::xhci::{DeviceId, Xhci};
-use super::{EndpointKind, Interface, endpoint_index};
+use super::{EndpointKind, Interface, Setup, endpoint_index};
 use crate::block::{self, BlockDevice, IoError, SECTOR};
 use crate::mem::dma::DmaBuffer;
 use crate::sync::Mutex;
@@ -34,9 +34,15 @@ pub struct UsbDisk {
     dev: DeviceId,
     bulk_in: usize,
     bulk_out: usize,
+    /// Endpoint addresses, for CLEAR_FEATURE(ENDPOINT_HALT).
+    in_address: u8,
+    out_address: u8,
     sectors: u64,
     inner: Mutex<Inner>,
 }
+
+/// Attached disks, for the tests.
+static DISKS: Mutex<alloc::vec::Vec<Arc<UsbDisk>>> = Mutex::new(alloc::vec::Vec::new());
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dir {
@@ -60,22 +66,38 @@ impl UsbDisk {
         s[15..15 + cdb.len()].copy_from_slice(cdb);
         let base = inner.scratch.phys();
         if self.xhci.bulk(self.dev, self.bulk_out, base, 31).is_err() {
+            self.recover(false);
             return false;
         }
         if dir != Dir::None && len > 0 {
             let ep = if dir == Dir::In { self.bulk_in } else { self.bulk_out };
             if self.xhci.bulk(self.dev, ep, data, len).is_err() {
-                return false;
+                // A stalled data stage is followed by the CSW (BOT 6.7.2).
+                self.recover(dir == Dir::In);
             }
         }
         inner.scratch.as_mut_slice()[64..77].fill(0);
         if self.xhci.bulk(self.dev, self.bulk_in, base + 64, 13).is_err() {
+            self.recover(true);
             return false;
         }
         let c = &inner.scratch.as_mut_slice()[64..77];
         let sig = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
         let tag = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
         sig == CSW_SIGNATURE && tag == inner.tag && c[12] == 0
+    }
+
+    /// Un-halts a bulk endpoint after a failed transfer, on the controller
+    /// and the device, so that the next command can use it.
+    fn recover(&self, input: bool) {
+        let (ep, address) =
+            if input { (self.bulk_in, self.in_address) } else { (self.bulk_out, self.out_address) };
+        if let Err(e) = self.xhci.reset_endpoint(self.dev, ep) {
+            log::warn!("usb-msc: {}: endpoint reset failed: {e:?}", self.name);
+        }
+        let clear_halt =
+            Setup { request_type: 0x02, request: 1, value: 0, index: address as u16, length: 0 };
+        let _ = self.xhci.control(self.dev, clear_halt, None);
     }
 
     fn rw(&self, inner: &mut Inner, write: bool, lba: u64, count: usize) -> Result<(), IoError> {
@@ -142,6 +164,8 @@ pub fn attach(xhci: &'static Xhci, dev: DeviceId, iface: &Interface) {
         dev,
         bulk_in,
         bulk_out,
+        in_address: bin.address,
+        out_address: bout.address,
         sectors: 0,
         inner: Mutex::new(Inner { scratch, bounce, tag: 0 }),
     };
@@ -177,5 +201,26 @@ pub fn attach(xhci: &'static Xhci, dev: DeviceId, iface: &Interface) {
     drop(inner);
     disk.sectors = last as u64 + 1;
     log::info!("usb-msc: {} on slot {}, {} sectors", disk.name, dev.slot, disk.sectors);
-    block::register(Arc::new(disk));
+    let disk = Arc::new(disk);
+    DISKS.lock().push(disk.clone());
+    block::register(disk);
 }
+
+/// A halted bulk endpoint is recovered and the disk keeps working.
+fn stall_recovery() {
+    let Some(disk) = DISKS.lock().first().cloned() else { return };
+    let mut inner = disk.inner.lock();
+    let csw = inner.scratch.phys() + 64;
+    // A bulk IN with no command outstanding: the device stalls it.
+    let r = disk.xhci.bulk(disk.dev, disk.bulk_in, csw, 13);
+    crate::check!(matches!(r, Err(super::TransferError::Failed(_))));
+    disk.recover(true);
+    let ready = &[TEST_UNIT_READY, 0, 0, 0, 0, 0];
+    crate::check!(disk.command(&mut inner, ready, Dir::None, 0, 0));
+    let data = inner.bounce.phys();
+    let mut cdb = [0u8; 10];
+    cdb[0] = READ_10;
+    cdb[8] = 1;
+    crate::check!(disk.command(&mut inner, &cdb, Dir::In, data, SECTOR as u32));
+}
+crate::ktest!("usb_msc", stall_recovery);

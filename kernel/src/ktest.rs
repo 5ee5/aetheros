@@ -100,9 +100,10 @@ pub fn run_all() -> ! {
             suite = t.suite;
             crate::kprintln!("ktest: [{suite}]");
         }
-        crate::sched::quiesce();
+        // Dead threads are reaped as soon as they leave their CPU: one still
+        // waiting a second later means the reaper missed a wakeup.
+        record(crate::sched::quiesce(), "dead threads reaped before the test", t.name, 0);
         (t.func)();
-        let _ = t.name;
     }
     let (run, failed) = (CHECKS.load(Ordering::Relaxed), FAILED.load(Ordering::Relaxed));
     crate::kprintln!("ktest: {run} run, {failed} failed");

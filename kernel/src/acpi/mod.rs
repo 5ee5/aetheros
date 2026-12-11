@@ -115,7 +115,15 @@ pub struct Madt {
 
 impl Madt {
     fn parse(t: Table) -> Self {
-        let b = t.body();
+        Self::parse_body(t.body())
+    }
+
+    /// Parses the MADT after its standard header. A record shorter than
+    /// its type requires is skipped, not read past its end.
+    fn parse_body(b: &[u8]) -> Self {
+        if b.len() < 8 {
+            return Madt::default();
+        }
         let mut m = Madt { lapic_address: u32_at(b, 0) as u64, ..Default::default() };
         let mut off = 8;
         while off + 2 <= b.len() {
@@ -124,9 +132,25 @@ impl Madt {
                 break;
             }
             let r = &b[off..off + len];
+            off += len;
+            let min = match ty {
+                0 => 8,
+                1 => 12,
+                2 => 10,
+                5 => 12,
+                9 => 16,
+                _ => 2,
+            };
+            if len < min {
+                log::warn!("acpi: MADT record type {ty} is {len} bytes, skipped");
+                continue;
+            }
+            // Processor entries: only those enabled now. Online-capable ones
+            // (bit 1) are hot-pluggable, not present at boot, and get no
+            // INIT/SIPI.
             match ty {
-                // Processor Local APIC: enabled or online-capable.
-                0 if u32_at(r, 4) & 3 != 0 => {
+                // Processor Local APIC.
+                0 if u32_at(r, 4) & 1 != 0 => {
                     m.cpus.push(CpuEntry { acpi_id: r[2] as u32, apic_id: r[3] as u32 })
                 }
                 1 => m.ioapics.push(IoApicEntry {
@@ -146,12 +170,11 @@ impl Madt {
                 // Local APIC address override.
                 5 => m.lapic_address = u64_at(r, 4),
                 // Processor Local x2APIC.
-                9 if u32_at(r, 8) & 3 != 0 => {
+                9 if u32_at(r, 8) & 1 != 0 => {
                     m.cpus.push(CpuEntry { acpi_id: u32_at(r, 12), apic_id: u32_at(r, 4) })
                 }
                 _ => {}
             }
-            off += len;
         }
         m
     }
@@ -358,6 +381,22 @@ fn madt_sane() {
     crate::check_eq!(Some(m.cpus[0].apic_id), bsp);
 }
 crate::ktest!("acpi", madt_sane);
+
+fn madt_records() {
+    let mut b = alloc::vec![0u8; 8];
+    b[0..4].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+    b.extend_from_slice(&[0, 8, 0, 0, 1, 0, 0, 0]); // CPU, APIC 0, enabled
+    b.extend_from_slice(&[0, 8, 1, 1, 2, 0, 0, 0]); // APIC 1, online-capable only
+    b.extend_from_slice(&[0, 8, 2, 2, 0, 0, 0, 0]); // APIC 2, disabled
+    b.extend_from_slice(&[1, 4, 0, 0]); // I/O APIC record cut short
+    b.extend_from_slice(&[0, 8, 3, 3, 1, 0, 0, 0]); // APIC 3, enabled
+    let m = Madt::parse_body(&b);
+    crate::check_eq!(m.lapic_address, 0xfee0_0000);
+    crate::check_eq!(m.cpus.iter().map(|c| c.apic_id).collect::<Vec<_>>(), alloc::vec![0, 3]);
+    crate::check!(m.ioapics.is_empty());
+    crate::check!(Madt::parse_body(&[0; 4]).cpus.is_empty()); // truncated header
+}
+crate::ktest!("acpi_madt", madt_records);
 
 fn s5_parsing() {
     // QEMU: Name(_S5, Package(4) { Zero, Zero, Zero, Zero })

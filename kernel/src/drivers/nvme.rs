@@ -37,6 +37,8 @@ struct Queue {
     head: u16,
     phase: bool,
     cid: u16,
+    /// The last command timed out; the device may still act on it.
+    timed_out: bool,
 }
 
 impl Queue {
@@ -49,6 +51,7 @@ impl Queue {
             head: 0,
             phase: true,
             cid: 0,
+            timed_out: false,
         })
     }
 }
@@ -99,6 +102,7 @@ impl Ctrl {
             let dw3 = || unsafe { q.cq.ptr::<u32>(slot + 12).read_volatile() };
             if !poll(TIMEOUT_MS, || (dw3() >> 16) & 1 == q.phase as u32) {
                 log::warn!("nvme: command {opcode:#x} timed out");
+                q.timed_out = true;
                 return Err(IoError::Device);
             }
             let dw3 = dw3();
@@ -139,7 +143,23 @@ impl NvmeNamespace {
         let p = inner.bounce.phys();
         let prp2 = if count * SECTOR > 4096 { p + 4096 } else { 0 };
         let cdw = [lba as u32, (lba >> 32) as u32, (count - 1) as u32, 0, 0, 0];
-        self.ctrl.submit(&mut inner.io, opcode, self.nsid, [p, prp2], cdw)
+        let r = self.ctrl.submit(&mut inner.io, opcode, self.nsid, [p, prp2], cdw);
+        if inner.io.timed_out {
+            inner.io.timed_out = false;
+            retire(&mut inner.bounce);
+        }
+        r
+    }
+}
+
+/// Swaps in a fresh bounce buffer after a timeout and leaks the old one.
+/// The device may still carry out the timed-out command: a late read would
+/// overwrite whatever the buffer held next, and a late write would store
+/// it to the old LBA. Leaked, the old buffer only ever holds its own data.
+fn retire(bounce: &mut DmaBuffer) {
+    match DmaBuffer::new(BOUNCE) {
+        Some(fresh) => core::mem::forget(core::mem::replace(bounce, fresh)),
+        None => log::warn!("nvme: no memory to replace the bounce buffer after a timeout"),
     }
 }
 
