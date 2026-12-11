@@ -52,6 +52,7 @@ const LINK: u32 = 6;
 const ENABLE_SLOT: u32 = 9;
 const ADDRESS_DEVICE: u32 = 11;
 const CONFIGURE_ENDPOINT: u32 = 12;
+const EVALUATE_CONTEXT: u32 = 13;
 const EV_TRANSFER: u32 = 32;
 const EV_COMMAND: u32 = 33;
 
@@ -391,10 +392,18 @@ impl Xhci {
         let dev_ctx = DmaBuffer::new(32 * self.ctx_size)?;
         let input = DmaBuffer::new(33 * self.ctx_size)?;
         let ep0 = Ring::new()?;
+        // EP0's size is fixed for low, high and super speed. A full-speed
+        // device may use 8, 16, 32 or 64: start at 64 and correct it from
+        // bMaxPacketSize0 below.
         let mps0: u32 = match speed {
             2 => 8,     // low speed
             4.. => 512, // super speed
             _ => 64,    // full / high speed
+        };
+        let ring = ep0.phys();
+        // CErr 3, control, dequeue cycle 1, average TRB length 8.
+        let ep0_ctx = move |mps: u32| {
+            [0, 3 << 1 | 4 << 3 | mps << 16, ring as u32 | 1, (ring >> 32) as u32, 8, 0, 0, 0]
         };
         // SAFETY (all context writes below): in bounds of their buffers,
         // which the controller only reads during the commands that follow.
@@ -410,16 +419,7 @@ impl Xhci {
                 0,
                 0,
             ]);
-            self.ep_ctx(&input, 1).write_volatile([
-                0,
-                3 << 1 | 4 << 3 | mps0 << 16, // CErr 3, control
-                ep0.phys() as u32 | 1,
-                (ep0.phys() >> 32) as u32,
-                8,
-                0,
-                0,
-                0,
-            ]);
+            self.ep_ctx(&input, 1).write_volatile(ep0_ctx(mps0));
         }
         {
             let s = self.state.lock();
@@ -441,7 +441,24 @@ impl Xhci {
                 Setup { request_type: 0x80, request: 6, value: ty << 8, index: 0, length: len };
             self.control(id, setup, Some(buf.phys())).ok()
         };
-        get(1, 18)?; // device descriptor (the controller learned EP0's size)
+        // The first 8 bytes of the device descriptor arrive in one packet
+        // whatever EP0's size, and end with bMaxPacketSize0.
+        get(1, 8)?;
+        let real = buf.as_mut_slice()[7] as u32;
+        if speed == 1 && real != mps0 && matches!(real, 8 | 16 | 32) {
+            // SAFETY: as above; the controller reads it during Evaluate Context.
+            unsafe {
+                input.ptr::<[u32; 8]>(0).write_volatile([0, 0b10, 0, 0, 0, 0, 0, 0]); // EP0 only
+                self.ep_ctx(&input, 1).write_volatile(ep0_ctx(real));
+            }
+            let cmd = trb_type(EVALUATE_CONTEXT) | (slot as u32) << 24;
+            if self.command_ok(input.phys(), cmd).is_none() {
+                log::warn!("xhci: port {port}: setting EP0 size {real} failed");
+                return None;
+            }
+            log::info!("xhci: port {port}: EP0 max packet size {real}");
+        }
+        get(1, 18)?; // the whole device descriptor
         get(2, 9)?;
         let total = u16::from_le_bytes([buf.as_mut_slice()[2], buf.as_mut_slice()[3]]).min(4096);
         get(2, total)?;
