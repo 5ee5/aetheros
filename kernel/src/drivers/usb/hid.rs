@@ -74,6 +74,9 @@ pub fn attach(xhci: &'static Xhci, dev: DeviceId, iface: &Interface) {
     let _ = xhci.control(dev, class_request(0x0b), None);
     let _ = xhci.control(dev, class_request(0x0a), None);
     let len = (ep.max_packet as u32).clamp(8, 64);
+    // CLEAR_FEATURE(ENDPOINT_HALT) on the interrupt-IN endpoint.
+    let clear_halt =
+        Setup { request_type: 0x02, request: 1, value: 0, index: ep.address as u16, length: 0 };
     crate::sched::spawn("usb-kbd", move || {
         let mut kbd = Keyboard::default();
         let mut out = Vec::new();
@@ -96,7 +99,13 @@ pub fn attach(xhci: &'static Xhci, dev: DeviceId, iface: &Interface) {
                     }
                     Ok(Some(_)) => break,
                     Err(e) => {
-                        log::warn!("usb-hid: transfer failed: {e:?}");
+                        // The error halted the endpoint: un-halt it on both
+                        // sides before re-arming, or no report ever arrives.
+                        log::warn!("usb-hid: transfer failed: {e:?}, resetting the endpoint");
+                        if let Err(e) = xhci.reset_endpoint(dev, index) {
+                            log::warn!("usb-hid: endpoint reset failed: {e:?}");
+                        }
+                        let _ = xhci.control(dev, clear_halt, None);
                         let _ = crate::sched::sleep_ms(100);
                         break;
                     }
