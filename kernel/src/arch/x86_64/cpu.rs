@@ -1,6 +1,7 @@
 //! Small CPU-control helpers.
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[inline]
 pub fn interrupts_enabled() -> bool {
@@ -70,4 +71,28 @@ pub fn enable_features() -> (bool, bool) {
         regs::write_cr4(cr4);
     }
     (smep, smap)
+}
+
+/// 64 bits that an outside observer cannot predict: RDRAND when the CPU has
+/// it, otherwise the TSC and a per-call counter through SplitMix64. Good
+/// enough for protocol IDs and ports; not for keys.
+pub fn random_u64() -> u64 {
+    if cpuid(1, 0).2 & (1 << 30) != 0 {
+        for _ in 0..10 {
+            let (v, ok): (u64, u8);
+            // SAFETY: CPUID reported RDRAND; it only writes the registers.
+            unsafe {
+                asm!("rdrand {}", "setc {}", out(reg) v, out(reg_byte) ok, options(nomem, nostack))
+            };
+            if ok != 0 {
+                return v;
+            }
+        }
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut z = super::time::rdtsc()
+        ^ COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed).rotate_left(29);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }

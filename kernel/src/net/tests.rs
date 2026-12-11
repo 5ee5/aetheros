@@ -67,15 +67,17 @@ fn dns_messages() {
     r[7] = 2; // two answers
     r.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 16]);
     r.extend_from_slice(&[0xc0, 16, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34]);
-    check_eq!(dns::parse(&r, 7), Some(Some(Ip([93, 184, 216, 34]))));
-    check_eq!(dns::parse(&r, 8), None);
+    check_eq!(dns::parse(&r, &q), Some(Some(Ip([93, 184, 216, 34]))));
+    // A reply to another ID, or for another name, is not ours.
+    check_eq!(dns::parse(&r, &dns::query(8, "www.example.com").unwrap()), None);
+    check_eq!(dns::parse(&r, &dns::query(7, "www.example.org").unwrap()), None);
     // No answers: a valid "not found".
     let mut nx = q.clone();
     nx[2] = 0x81;
     nx[3] = 0x83;
-    check_eq!(dns::parse(&nx, 7), Some(None));
+    check_eq!(dns::parse(&nx, &q), Some(None));
     // A truncated record is rejected.
-    check_eq!(dns::parse(&r[..r.len() - 2], 7), None);
+    check_eq!(dns::parse(&r[..r.len() - 2], &q), None);
     // Literal addresses resolve without a server.
     check_eq!(dns::resolve("10.0.2.100"), Ok(Ip([10, 0, 2, 100])));
 }

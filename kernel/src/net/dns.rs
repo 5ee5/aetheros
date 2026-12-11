@@ -3,7 +3,6 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, Ordering};
 
 use super::{Ip, arp, config, ipv4, udp};
 use crate::sched::{Interrupted, WaitQueue};
@@ -13,7 +12,8 @@ const PORT: u16 = 53;
 const TYPE_A: u16 = 1;
 const CLASS_IN: u16 = 1;
 
-static NEXT_ID: AtomicU16 = AtomicU16::new(0x1234);
+/// Source ports are picked at random from here up.
+const EPHEMERAL: u16 = 49152;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsError {
@@ -66,17 +66,22 @@ fn skip_name(m: &[u8], mut at: usize) -> Option<usize> {
     }
 }
 
-/// Extracts the first A record from a response to query `id`. `Ok(None)`:
-/// a valid answer without an address (NXDOMAIN, or only CNAMEs).
-pub fn parse(m: &[u8], id: u16) -> Option<Option<Ip>> {
-    if m.len() < 12 || super::be16(m, 0) != id || super::be16(m, 2) & 0x8000 == 0 {
+/// Extracts the first A record from a response to `query` (as built by
+/// [`query`]). The response must carry the query's ID and repeat its
+/// question exactly. `Ok(None)`: a valid answer without an address
+/// (NXDOMAIN, or only CNAMEs).
+pub fn parse(m: &[u8], query: &[u8]) -> Option<Option<Ip>> {
+    let question = query.get(12..)?;
+    if m.len() < 12
+        || m[0..2] != query[0..2]
+        || super::be16(m, 2) & 0x8000 == 0
+        || super::be16(m, 4) != 1
+        || m.get(12..12 + question.len())? != question
+    {
         return None;
     }
-    let (qd, an) = (super::be16(m, 4), super::be16(m, 6));
-    let mut at = 12;
-    for _ in 0..qd {
-        at = skip_name(m, at)? + 4;
-    }
+    let an = super::be16(m, 6);
+    let mut at = 12 + question.len();
     for _ in 0..an {
         at = skip_name(m, at)?;
         let rr = m.get(at..at + 10)?;
@@ -92,6 +97,20 @@ pub fn parse(m: &[u8], id: u16) -> Option<Option<Ip>> {
     Some(None)
 }
 
+/// Binds a random ephemeral port, so that a forged reply has to guess it
+/// as well as the query ID.
+fn bind_random(
+    handler: impl Fn(Ip, u16, &[u8]) + Send + Sync + Clone + 'static,
+) -> Option<udp::Binding> {
+    for _ in 0..16 {
+        let port = EPHEMERAL + (crate::arch::x86_64::cpu::random_u64() % (1 << 14)) as u16;
+        if let Some(b) = udp::bind(port, handler.clone()) {
+            return Some(b);
+        }
+    }
+    udp::bind_any(EPHEMERAL, handler)
+}
+
 /// Resolves `name` to an IPv4 address: three tries, a second each.
 pub fn resolve(name: &str) -> Result<Ip, DnsError> {
     if let Some(ip) = Ip::parse(name) {
@@ -101,22 +120,21 @@ pub fn resolve(name: &str) -> Result<Ip, DnsError> {
     if server.is_unspecified() {
         return Err(DnsError::NoServer);
     }
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let q = query(id, name)?;
+    let q = Arc::new(query(crate::arch::x86_64::cpu::random_u64() as u16, name)?);
     let answer: Arc<IrqSpinLock<Option<Option<Ip>>>> = Arc::new(IrqSpinLock::new(None));
     let arrived = Arc::new(WaitQueue::new());
     let binding = {
-        let (answer, arrived) = (answer.clone(), arrived.clone());
-        udp::bind_any(53000, move |src, sport, data| {
+        let (answer, arrived, q) = (answer.clone(), arrived.clone(), q.clone());
+        let handler = move |src, sport, data: &[u8]| {
             if src == server
                 && sport == PORT
-                && let Some(a) = parse(data, id)
+                && let Some(a) = parse(data, &q)
             {
                 *answer.lock() = Some(a);
                 arrived.wake_all();
             }
-        })
-        .ok_or(DnsError::NoServer)?
+        };
+        bind_random(handler).ok_or(DnsError::NoServer)?
     };
     if arp::resolve(ipv4::next_hop(server))?.is_none() {
         return Err(DnsError::Timeout);

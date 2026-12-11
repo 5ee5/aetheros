@@ -10,7 +10,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, Ordering};
 
 use super::{Ip, arp, config, ipv4, pseudo_checksum};
-use crate::arch::x86_64::time;
 use crate::sched::{Interrupted, WaitQueue};
 use crate::sync::IrqSpinLock;
 
@@ -278,7 +277,7 @@ pub fn connect(remote: Ip, port: u16) -> Result<Arc<Conn>, TcpError> {
     if arp::resolve(ipv4::next_hop(remote))?.is_none() {
         return Err(TcpError::Unreachable);
     }
-    let isn = time::rdtsc() as u32;
+    let isn = crate::arch::x86_64::cpu::random_u64() as u32;
     let conn = {
         let mut conns = CONNS.lock();
         let c = Arc::new(Conn {
