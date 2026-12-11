@@ -1,12 +1,5 @@
-build/
-dist/
-*.o
-*.so
-*.elf
-*.efi
-*.iso
-*.img
-*.map
+/target
+/dist
 
 # Internal dev / AI tooling files
 CLAUDE.md
@@ -15,4 +8,3 @@ ROADMAP.md
 ARCHITECTURE.md
 CHANGELOG.md
 KNOWN_LIMITATIONS.md
-
