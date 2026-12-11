@@ -271,6 +271,12 @@ pub(crate) extern "sysv64" fn finish_switch() {
     let s = unsafe { cpu_sched() };
     if let Some(prev) = s.prev.take() {
         prev.on_cpu.store(false, Ordering::Release);
+        // A dead thread queues itself for the reaper before it switches
+        // away. A reaper that looked in between saw it still on a CPU and
+        // went back to sleep: wake it again now that the stack is free.
+        if prev.state() == State::Dead {
+            super::reaper_wakeup();
+        }
     }
 }
 
