@@ -139,8 +139,21 @@ fn build_trampoline_tables() -> [Frame; 3] {
 pub fn start_aps() -> u32 {
     let madt = acpi::madt();
     let bsp = lapic::id();
-    let aps: alloc::vec::Vec<u32> =
-        madt.cpus.iter().map(|c| c.apic_id).filter(|&id| id != bsp).collect();
+    // The LAPIC runs in xAPIC mode, whose IPI destination is 8 bits: an
+    // x2APIC id above 255 would wrap onto another CPU (0: the BSP).
+    let aps: alloc::vec::Vec<u32> = madt
+        .cpus
+        .iter()
+        .map(|c| c.apic_id)
+        .filter(|&id| id != bsp)
+        .filter(|&id| {
+            let ok = id <= 0xff;
+            if !ok {
+                log::warn!("smp: LAPIC id {id} needs x2APIC mode, not starting it");
+            }
+            ok
+        })
+        .collect();
     if aps.is_empty() {
         return 1;
     }
@@ -159,6 +172,9 @@ pub fn start_aps() -> u32 {
     let data = PhysAddr::new(TRAMPOLINE + (data - start)).to_virt().as_mut_ptr::<TrampolineData>();
 
     let tables = build_trampoline_tables();
+    // An AP that misses its deadline may still start later, on the
+    // trampoline tables: they are then kept rather than freed.
+    let mut late = false;
     for (i, &apic_id) in aps.iter().enumerate() {
         if i + 1 >= percpu::MAX_CPUS {
             log::warn!("smp: more than {} CPUs, ignoring the rest", percpu::MAX_CPUS);
@@ -196,10 +212,25 @@ pub fn start_aps() -> u32 {
             core::hint::spin_loop();
         }
         if online() == before {
-            log::warn!("smp: CPU with LAPIC id {apic_id} did not come up");
+            late = true;
+            // SAFETY: as above.
+            if unsafe { (&raw const (*data).ready).read_volatile() } == 0 {
+                // It has not read its stack and index yet. Rewriting them
+                // for the next AP could hand one stack to two CPUs if this
+                // one starts late, so leave them to it and stop here.
+                log::warn!(
+                    "smp: CPU with LAPIC id {apic_id} did not start; not starting the remaining {}",
+                    aps.len() - i - 1
+                );
+                break;
+            }
+            // It has its stack and index, so the next AP can have the page.
+            log::warn!("smp: CPU with LAPIC id {apic_id} started but did not come online");
         }
     }
-    tables.into_iter().for_each(pmm::free);
+    if !late {
+        tables.into_iter().for_each(pmm::free);
+    }
     online()
 }
 
