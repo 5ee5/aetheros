@@ -7,8 +7,14 @@ use anyhow::{Result, bail};
 
 use crate::image::BootFiles;
 
+/// The repository root. `cargo run` sets CARGO_MANIFEST_DIR at run time;
+/// the compile-time value is only a fallback, since it goes stale when the
+/// checkout is moved and cargo reuses the old xtask binary.
 pub fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    Path::new(&manifest).parent().unwrap().to_path_buf()
 }
 
 fn cargo(args: &[&str]) -> Result<()> {
