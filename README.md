@@ -73,6 +73,17 @@ HTTP responder on the host (`target/xtask/httpd.sh`), so these scenarios need no
 `AETHEROS_INTERNET=1 cargo xtask test net-internet` also fetches `http://example.com/` through
 the host's DNS.
 
+## Releases
+
+Every push to `main` that changes more than Markdown or `docs/` publishes a GitHub release
+([release.yml](.github/workflows/release.yml)), as in the original repository. Lint and the full
+test suite must pass first. Each release carries a gzipped bootable USB image, the ESP tree, the
+kernel ELF, the UEFI loader and `SHA256SUMS`.
+
+Versions start at `v0.1.0`, and each release bumps the patch number by default. To bump further,
+put `[minor]` or `[major]` in a commit subject, or use Conventional Commit forms: `feat:` for a
+minor bump, `type!:` or a `BREAKING CHANGE:` footer for a major one.
+
 ## Layout
 
 ```

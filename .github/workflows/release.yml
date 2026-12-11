@@ -1,0 +1,174 @@
+name: release
+
+# Every push to main that touches more than docs cuts a tested release, as in
+# the original AetherOS repository.
+on:
+  push:
+    branches: [main]
+    # GitHub skips the run only when every changed path matches.
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+
+# One release at a time, so two quick pushes never compute the same tag.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version tag
+        id: tag
+        run: |
+          LATEST=$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+(\.[0-9]+)?$' | head -1 || true)
+
+          if [ -n "$LATEST" ]; then
+            SUBJECTS=$(git log --format="%s" "${LATEST}..HEAD")
+            BODIES=$(git log --format="%B" "${LATEST}..HEAD")
+          else
+            SUBJECTS=$(git log --format="%s")
+            BODIES=$(git log --format="%B")
+          fi
+
+          # Bump level, highest wins:
+          #   major: [major] in a subject, a "type!:" subject, or a
+          #          "BREAKING CHANGE:" footer
+          #   minor: [minor] in a subject, or a "feat:" / "feat(scope):" subject
+          #   patch: everything else
+          BUMP="patch"
+          if   echo "$SUBJECTS" | grep -qE '(^| )\[major\]( |$)'; then BUMP="major"
+          elif echo "$SUBJECTS" | grep -qE '(^| )\[minor\]( |$)'; then BUMP="minor"
+          elif echo "$SUBJECTS" | grep -qE '^[a-z]+(\([^)]+\))?!:' \
+               || echo "$BODIES" | grep -qE '^BREAKING CHANGE:'; then BUMP="major"
+          elif echo "$SUBJECTS" | grep -qE '^feat(\([^)]+\))?:'; then BUMP="minor"
+          fi
+
+          if [ -z "$LATEST" ]; then
+            # First release of the rewrite: all twelve stages are in.
+            NEXT="v0.1.0"
+          else
+            VER="${LATEST#v}"
+            MAJOR=$(echo "$VER" | cut -d. -f1)
+            MINOR=$(echo "$VER" | cut -d. -f2)
+            PATCH=$(echo "$VER" | cut -d. -f3)
+            PATCH=${PATCH:-0}
+            case "$BUMP" in
+              major) NEXT="v$((MAJOR + 1)).0.0" ;;
+              minor) NEXT="v${MAJOR}.$((MINOR + 1)).0" ;;
+              *)     NEXT="v${MAJOR}.${MINOR}.$((PATCH + 1))" ;;
+            esac
+          fi
+
+          echo "tag=$NEXT" >> "$GITHUB_OUTPUT"
+          echo "prev=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "bump=$BUMP" >> "$GITHUB_OUTPUT"
+          echo "Bump level: $BUMP, next release: $NEXT"
+
+          if git rev-parse -q --verify "refs/tags/$NEXT" >/dev/null; then
+            echo "::error::Tag $NEXT already exists; not overwriting it."
+            exit 1
+          fi
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf e2fsprogs nasm
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Clone reference (C userland)
+        run: git clone --depth 1 https://github.com/5ee5/AetherOS reference
+
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # This workflow runs alongside CI, so a red CI would not stop it:
+      # run the same checks before publishing anything.
+      - name: Test before publishing
+        run: |
+          cargo fmt --all --check
+          cargo xtask clippy
+          cargo xtask test
+
+      - name: Build USB image
+        run: cargo xtask usb
+
+      - name: Package artifacts
+        run: |
+          TAG=${{ steps.tag.outputs.tag }}
+          mkdir -p dist/esp/EFI/BOOT dist/esp/EFI/OS
+          cp target/x86_64-unknown-uefi/release/bootloader.efi dist/esp/EFI/BOOT/BOOTX64.EFI
+          cp target/x86_64-unknown-none/release/kernel dist/esp/EFI/OS/KERNEL.ELF
+          : > dist/esp/EFI/OS/CMDLINE
+          tar -czf dist/aetheros-rs-${TAG}-esp.tar.gz -C dist esp
+          cp target/x86_64-unknown-none/release/kernel dist/aetheros-rs-${TAG}-kernel.elf
+          cp target/x86_64-unknown-uefi/release/bootloader.efi dist/aetheros-rs-${TAG}-BOOTX64.EFI
+          gzip -c target/xtask/usb.img > dist/aetheros-rs-${TAG}-usb.img.gz
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum aetheros-rs-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Build release notes
+        run: |
+          TAG=${{ steps.tag.outputs.tag }}
+          PREV=${{ steps.tag.outputs.prev }}
+          if [ -n "$PREV" ]; then
+            CHANGES=$(git log --oneline "${PREV}..HEAD" | sed 's/^/- /')
+          else
+            CHANGES=$(git log --oneline | sed 's/^/- /')
+          fi
+          [ -z "$CHANGES" ] && CHANGES="- (no changes since the last release)"
+          case "${{ steps.tag.outputs.bump }}" in
+            major) BUMP_LABEL="major" ;;
+            minor) BUMP_LABEL="minor feature" ;;
+            *)     BUMP_LABEL="patch" ;;
+          esac
+          [ -z "$PREV" ] && BUMP_LABEL="first release"
+          {
+            echo "## Changes since the last release"
+            echo ""
+            echo "$CHANGES"
+            echo ""
+            echo "> Version bump: **${BUMP_LABEL}**"
+            echo ""
+            echo "## Artifacts"
+            echo "- \`aetheros-rs-${TAG}-usb.img.gz\`: bootable disk image (GPT: ESP + ext2 root with the reference userland). Unpack it and write it to a USB stick with \`dd\`."
+            echo "- \`aetheros-rs-${TAG}-esp.tar.gz\`: the ESP tree (\`EFI/BOOT/BOOTX64.EFI\`, \`EFI/OS/KERNEL.ELF\`, \`EFI/OS/CMDLINE\`)"
+            echo "- \`aetheros-rs-${TAG}-kernel.elf\`: the kernel ELF (higher half, loaded by the UEFI loader)"
+            echo "- \`aetheros-rs-${TAG}-BOOTX64.EFI\`: the UEFI loader"
+            echo "- \`SHA256SUMS\`: checksums for the files above"
+            echo ""
+            echo "> Lint and the full QEMU test suite (AHCI, NVMe, USB, network, desktop) passed before these were published."
+          } > dist/notes.md
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG=${{ steps.tag.outputs.tag }}
+          gh release create "$TAG" \
+            --target "$GITHUB_SHA" \
+            --title "AetherOS-rs $TAG" \
+            --notes-file dist/notes.md \
+            dist/aetheros-rs-${TAG}-usb.img.gz \
+            dist/aetheros-rs-${TAG}-esp.tar.gz \
+            dist/aetheros-rs-${TAG}-kernel.elf \
+            dist/aetheros-rs-${TAG}-BOOTX64.EFI \
+            dist/SHA256SUMS
