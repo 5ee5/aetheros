@@ -8,7 +8,7 @@ The userland (tinylibc, an interactive shell and 34 programs) is written in C.
 **Since v3.0.0 the kernel and UEFI loader are written in Rust.** Versions 1 and 2 (up to v2.10.19)
 had a C and NASM kernel. The rewrite keeps the same memory layout and a system-call ABI that
 matches bit for bit, so the C userland in [`user/`](user) runs on it unchanged. The C kernel is on
-the [`c-kernel`](https://github.com/5ee5/AetherOS/tree/c-kernel) branch and at tag `v2.10.19`. The
+the [`c-kernel`](https://github.com/5ee5/aetheros/tree/c-kernel) branch and at tag `v2.10.19`. The
 rewrite's stage plan and the map from each C subsystem to its Rust module are in
 [docs/rust-rewrite-plan.md](docs/rust-rewrite-plan.md).
 
@@ -80,7 +80,7 @@ the host's DNS.
 ## Running on real hardware
 
 Write the USB image from `cargo xtask usb`, or `aetheros-vX.Y.Z-usb.img.gz` from a
-[release](https://github.com/5ee5/AetherOS/releases), to a stick (this erases it):
+[release](https://github.com/5ee5/aetheros/releases), to a stick (this erases it):
 
 ```sh
 gunzip -k aetheros-vX.Y.Z-usb.img.gz
