@@ -7,7 +7,7 @@ use core::mem::size_of;
 
 use spin::Once;
 
-use crate::arch::x86_64::port::{outb, outw};
+use crate::arch::x86_64::port::{inw, outb, outw};
 use crate::mem::addr::PhysAddr;
 
 #[repr(C, packed)]
@@ -173,7 +173,8 @@ impl Madt {
 struct Fadt {
     pm1a_cnt: u16,
     pm1b_cnt: u16,
-    slp_typ_s5: u16,
+    /// SLP_TYPa and SLP_TYPb for S5, from the DSDT's `_S5` package.
+    slp_typ_s5: Option<(u16, u16)>,
     /// Reset register (I/O space only) and value.
     reset: Option<(u16, u8)>,
 }
@@ -184,7 +185,7 @@ impl Fadt {
         let mut f = Fadt {
             pm1a_cnt: u32_at(b, 64) as u16,
             pm1b_cnt: u32_at(b, 68) as u16,
-            slp_typ_s5: 5, // QEMU's value; refined from the DSDT below
+            slp_typ_s5: None,
             reset: None,
         };
         // RESET_REG (generic address at 116) + RESET_VALUE (128), ACPI 2.0+.
@@ -193,18 +194,62 @@ impl Fadt {
         }
         let dsdt = u32_at(b, 40) as u64;
         if let Some(d) = (dsdt != 0).then(|| Table::at(PhysAddr::new(dsdt))).flatten() {
-            let bytes = d.bytes();
-            if let Some(i) = bytes.windows(4).position(|w| w == b"_S5_") {
-                // NameOp _S5_ PackageOp PkgLength NumElements BytePrefix(0x0a) value
-                if let Some(j) =
-                    bytes[i + 4..(i + 18).min(bytes.len())].iter().position(|&x| x == 0x0a)
-                {
-                    f.slp_typ_s5 = bytes.get(i + 4 + j + 1).copied().unwrap_or(5) as u16;
-                }
-            }
+            f.slp_typ_s5 = s5_package(d.bytes());
         }
         f
     }
+}
+
+/// Finds `Name(_S5, Package() { SLP_TYPa, SLP_TYPb, ... })` in AML and
+/// returns its first two elements. Returns `None` if `_S5` is missing or
+/// is not a plain package of integers (a method, say).
+fn s5_package(aml: &[u8]) -> Option<(u16, u16)> {
+    let mut from = 0;
+    while let Some(i) = aml[from..].windows(4).position(|w| w == b"_S5_") {
+        let at = from + i;
+        from = at + 4;
+        // NameOp, optionally a root prefix, then the name.
+        let named = at >= 1 && aml[at - 1] == 0x08
+            || at >= 2 && aml[at - 1] == b'\\' && aml[at - 2] == 0x08;
+        if !named || aml.get(at + 4) != Some(&0x12) {
+            continue; // not a Name with a PackageOp
+        }
+        // PkgLength: bits 7:6 of the lead byte count the bytes that follow.
+        let lead = *aml.get(at + 5)?;
+        let mut p = at + 6 + (lead >> 6) as usize;
+        let elements = *aml.get(p)?;
+        p += 1;
+        if elements < 2 {
+            return None;
+        }
+        let a = aml_integer(aml, &mut p)?;
+        let b = aml_integer(aml, &mut p)?;
+        return Some(((a & 7) as u16, (b & 7) as u16));
+    }
+    None
+}
+
+/// Decodes one AML integer constant at `*p` and advances past it.
+fn aml_integer(aml: &[u8], p: &mut usize) -> Option<u64> {
+    let op = *aml.get(*p)?;
+    let width = match op {
+        0x00 | 0x01 => {
+            *p += 1;
+            return Some(op as u64); // ZeroOp, OneOp
+        }
+        0xff => {
+            *p += 1;
+            return Some(u64::MAX); // OnesOp
+        }
+        0x0a => 1,
+        0x0b => 2,
+        0x0c => 4,
+        0x0e => 8,
+        _ => return None,
+    };
+    let bytes = aml.get(*p + 1..*p + 1 + width)?;
+    *p += 1 + width;
+    Some(bytes.iter().rev().fold(0, |v, &b| v << 8 | b as u64))
 }
 
 struct Acpi {
@@ -263,18 +308,29 @@ pub fn madt() -> &'static Madt {
 
 /// Enters S5 (soft off). Returns only if that failed.
 pub fn poweroff() {
-    if let Some(f) = ACPI.get().and_then(|a| a.fadt.as_ref())
-        && f.pm1a_cnt != 0
-    {
-        let v = (f.slp_typ_s5 << 10) | (1 << 13); // SLP_TYPx | SLP_EN
-        // SAFETY: PM1 control ports come from the FADT.
-        unsafe {
-            outw(f.pm1a_cnt, v);
-            if f.pm1b_cnt != 0 {
-                outw(f.pm1b_cnt, v);
-            }
-        }
+    let Some(f) = ACPI.get().and_then(|a| a.fadt.as_ref()) else { return };
+    let Some((typ_a, typ_b)) = f.slp_typ_s5 else {
+        log::warn!("acpi: no _S5 package in the DSDT, cannot power off");
+        return;
+    };
+    if f.pm1a_cnt == 0 {
+        return;
     }
+    const SLP_TYP: u16 = 7 << 10;
+    const SLP_EN: u16 = 1 << 13;
+    // SAFETY: PM1 control ports come from the FADT. Other bits (SCI_EN in
+    // particular) are kept; PM1b, if present, is written first, since the
+    // PM1a write is the one that usually takes effect.
+    unsafe {
+        if f.pm1b_cnt != 0 {
+            let v = inw(f.pm1b_cnt) & !(SLP_TYP | SLP_EN);
+            outw(f.pm1b_cnt, v | typ_b << 10 | SLP_EN);
+        }
+        let v = inw(f.pm1a_cnt) & !(SLP_TYP | SLP_EN);
+        outw(f.pm1a_cnt, v | typ_a << 10 | SLP_EN);
+    }
+    // The transition is not instantaneous.
+    crate::arch::x86_64::time::spin_us(100_000);
 }
 
 /// Resets the machine via the FADT reset register, then port 0xCF9.
@@ -302,3 +358,19 @@ fn madt_sane() {
     crate::check_eq!(Some(m.cpus[0].apic_id), bsp);
 }
 crate::ktest!("acpi", madt_sane);
+
+fn s5_parsing() {
+    // QEMU: Name(_S5, Package(4) { Zero, Zero, Zero, Zero })
+    crate::check_eq!(s5_package(b"\x08_S5_\x12\x06\x04\x00\x00\x00\x00"), Some((0, 0)));
+    // BytePrefix values, a two-byte PkgLength and a root prefix.
+    crate::check_eq!(
+        s5_package(b"\x10_S5_\x08\\_S5_\x12\x40\x00\x02\x0a\x07\x0a\x05"),
+        Some((7, 5))
+    );
+    // A method, not a package.
+    crate::check_eq!(s5_package(b"\x14_S5_\x01"), None);
+    crate::check_eq!(s5_package(b"\x08_S5_\x12\x03\x02\x0a"), None); // truncated
+    // The firmware we boot on must describe S5.
+    crate::check!(ACPI.get().and_then(|a| a.fadt.as_ref()).is_some_and(|f| f.slp_typ_s5.is_some()));
+}
+crate::ktest!("acpi_s5", s5_parsing);

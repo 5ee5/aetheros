@@ -40,6 +40,18 @@ pub unsafe fn outw(port: u16, value: u16) {
 /// # Safety
 /// See [`outb`].
 #[inline]
+pub unsafe fn inw(port: u16) -> u16 {
+    let value: u16;
+    // SAFETY: caller guarantees the port read is valid.
+    unsafe {
+        asm!("in ax, dx", out("ax") value, in("dx") port, options(nomem, nostack, preserves_flags))
+    };
+    value
+}
+
+/// # Safety
+/// See [`outb`].
+#[inline]
 pub unsafe fn outl(port: u16, value: u32) {
     // SAFETY: caller guarantees the port write is valid.
     unsafe {
