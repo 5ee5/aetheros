@@ -56,12 +56,19 @@ fn acquire() {
     }
 }
 
+/// Flushes `addr` here and on every other CPU. The local flush happens with
+/// interrupts already off: a thread that migrated between a local flush and
+/// the broadcast would leave its new CPU out of both.
 fn shoot(addr: u64) {
-    if PARTICIPANTS.load(Ordering::Acquire) <= 1 || !percpu::installed() {
-        return;
-    }
     let was = cpu::interrupts_enabled();
     cpu::disable_interrupts();
+    flush_local(addr);
+    if PARTICIPANTS.load(Ordering::Acquire) <= 1 || !percpu::installed() {
+        if was {
+            cpu::enable_interrupts();
+        }
+        return;
+    }
     acquire();
     let others = PARTICIPANTS.load(Ordering::Acquire) - 1;
     ADDRESS.store(addr, Ordering::Release);
@@ -79,12 +86,12 @@ fn shoot(addr: u64) {
     }
 }
 
-/// Invalidates `page` on every other CPU (the caller flushed locally).
+/// Invalidates `page` on every CPU, this one included.
 pub fn shootdown(page: Page) {
     shoot(page.addr().as_u64());
 }
 
-/// Flushes all non-global entries on every other CPU.
+/// Flushes all non-global entries on every CPU, this one included.
 pub fn shootdown_all() {
     shoot(FULL);
 }

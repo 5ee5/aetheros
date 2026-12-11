@@ -240,7 +240,6 @@ pub fn init() {
 
 /// Flushes one page from the TLB of every CPU that may cache it.
 pub fn flush(page: Page) {
-    regs::invlpg(page.addr().as_u64());
     crate::arch::x86_64::tlb::shootdown(page);
 }
 
