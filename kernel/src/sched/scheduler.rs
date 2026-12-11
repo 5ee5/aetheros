@@ -76,9 +76,21 @@ pub(super) fn interrupt(t: &Arc<Thread>) {
 
 /// Marks the current thread blocked, drops `guard` (the lock protecting the
 /// condition it waits for), and switches away. Returns once woken.
-pub(super) fn block_current<T>(me: &Arc<Thread>, guard: IrqSpinLockGuard<'_, T>) {
+///
+/// An `interruptible` wait returns at once if a kill is pending. The check
+/// is made under the run-queue lock, which [`Thread::kill`] takes to wake
+/// us: a kill that lands after the caller last looked either is seen here
+/// or finds us Blocked and wakes us.
+pub(super) fn block_current<T>(
+    me: &Arc<Thread>,
+    guard: IrqSpinLockGuard<'_, T>,
+    interruptible: bool,
+) {
     {
         let _rq = RQ.lock();
+        if interruptible && me.kill_pending() {
+            return;
+        }
         me.set_state(State::Blocked);
     }
     // A wakeup between here and the yield makes us Ready again (and queues
@@ -92,9 +104,13 @@ pub(super) fn block_current_until<T>(
     me: &Arc<Thread>,
     guard: IrqSpinLockGuard<'_, T>,
     deadline_ns: u64,
+    interruptible: bool,
 ) {
     {
         let mut rq = RQ.lock();
+        if interruptible && me.kill_pending() {
+            return;
+        }
         me.set_state(State::Blocked);
         me.sleep_until.store(deadline_ns, Ordering::Relaxed);
         rq.sleepers.push(me.clone());

@@ -33,7 +33,7 @@ impl WaitQueue {
             q.push_back(me.clone());
             // Marks us Blocked before the queue lock is dropped, so a wakeup
             // racing with us finds us blocked and makes us ready again.
-            scheduler::block_current(&me, q);
+            scheduler::block_current(&me, q, false);
         }
     }
 
@@ -44,12 +44,24 @@ impl WaitQueue {
         mut cond: impl FnMut() -> bool,
     ) -> Result<(), Interrupted> {
         let me = super::current();
-        let mut interrupted = false;
-        self.wait_until(|| {
-            interrupted = me.kill_pending();
-            interrupted || cond()
-        });
-        if interrupted { Err(Interrupted) } else { Ok(()) }
+        loop {
+            let mut q = self.waiters.lock();
+            let done = if me.kill_pending() {
+                Some(Err(Interrupted))
+            } else if cond() {
+                Some(Ok(()))
+            } else {
+                None
+            };
+            // A kill wakes us without dequeuing us: leave no stale entry
+            // (and no reference to this thread) behind.
+            q.retain(|t| !Arc::ptr_eq(t, &me));
+            if let Some(r) = done {
+                return r;
+            }
+            q.push_back(me.clone());
+            scheduler::block_current(&me, q, true);
+        }
     }
 
     /// Blocks until `cond()` is true (`Ok(true)`), the clock passes
@@ -78,7 +90,7 @@ impl WaitQueue {
                 return r;
             }
             q.push_back(me.clone());
-            scheduler::block_current_until(&me, q, deadline_ns);
+            scheduler::block_current_until(&me, q, deadline_ns, true);
         }
     }
 
