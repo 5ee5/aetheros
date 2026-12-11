@@ -197,12 +197,20 @@ impl Xhci {
     /// Moves every pending event into the completion table.
     fn reap(&self, s: &mut State) {
         loop {
-            let ev = s.events.ptr::<[u32; 4]>(s.ev_deq * 16);
+            let ev = s.events.ptr::<u32>(s.ev_deq * 16);
             // SAFETY: in bounds; volatile because the controller writes it.
-            let [lo, hi, status, control] = unsafe { ev.read_volatile() };
+            // The cycle dword is read first, and the rest only once it shows
+            // the TRB is ours: read in any other order, a TRB being written
+            // can pair the new cycle bit with the last lap's TRB pointer.
+            let control = unsafe { ev.add(3).read_volatile() };
             if control & CYCLE != s.ev_cycle {
                 break;
             }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            // SAFETY: as above.
+            let (lo, hi, status) = unsafe {
+                (ev.read_volatile(), ev.add(1).read_volatile(), ev.add(2).read_volatile())
+            };
             let ty = (control >> 10) & 0x3f;
             if ty == EV_TRANSFER || ty == EV_COMMAND {
                 let trb = lo as u64 | (hi as u64) << 32;
@@ -243,6 +251,7 @@ impl Xhci {
         let trb = {
             let mut s = self.state.lock();
             let trb = s.commands.push(param, 0, control);
+            s.done.remove(&trb);
             self.ring_doorbell(0, 0);
             trb
         };
@@ -283,6 +292,7 @@ impl Xhci {
             // The status stage runs opposite to the data stage.
             let status_in = len == 0 || !input;
             let trb = d.ep0.push(0, 0, trb_type(STATUS) | IOC | if status_in { DIR_IN } else { 0 });
+            s.done.remove(&trb);
             self.ring_doorbell(dev.slot, 1);
             trb
         };
@@ -301,6 +311,9 @@ impl Xhci {
         let e = d.eps.get_mut(ep).ok_or(TransferError::NoDevice)?;
         let dci = e.dci;
         let trb = e.ring.push(buf, len, trb_type(NORMAL) | IOC);
+        // A completion left from an earlier lap (one that arrived after its
+        // waiter timed out) must not answer this TRB.
+        s.done.remove(&trb);
         self.ring_doorbell(dev.slot, dci as u32);
         Ok(trb)
     }
