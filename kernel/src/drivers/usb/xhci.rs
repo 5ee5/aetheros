@@ -9,6 +9,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use super::{Endpoint, EndpointKind, Interface, Setup, TransferError};
+use crate::arch::x86_64::time;
 use crate::drivers::mmio::{Mmio, poll};
 use crate::drivers::pci;
 use crate::mem::dma::DmaBuffer;
@@ -530,6 +531,7 @@ impl Xhci {
         let op = caplen as u64;
         let x = Self::bare(cap, op, hcs1, hcc1)?;
         x.bios_handoff(hcc1);
+        let rerouted = route_intel_ports(dev);
         // Stop, then reset.
         x.op_write(USBCMD, x.op_read(USBCMD) & !CMD_RUN);
         poll(100, || x.op_read(USBSTS) & STS_HALTED != 0);
@@ -586,6 +588,11 @@ impl Xhci {
             devices: BTreeMap::new(),
         };
         x.op_write(USBCMD, x.op_read(USBCMD) | CMD_RUN);
+        if rerouted {
+            // Devices just moved over from EHCI: let them reconnect and
+            // debounce before the root ports are scanned.
+            time::spin_us(PORT_SETTLE_MS * 1000);
+        }
         if !poll(100, || x.op_read(USBSTS) & STS_HALTED == 0) {
             log::warn!("xhci: controller did not start");
             return None;
@@ -636,6 +643,41 @@ impl Xhci {
             off = if next == 0 { 0 } else { off + next as u64 * 4 };
         }
     }
+}
+
+// Intel PCH port routing (xHCI PCI config space). On these chipsets the
+// USB ports power up on the companion EHCI controllers until the OS moves
+// them, so without this the xHCI sees no devices.
+const XUSB2PR: u8 = 0xd0; // USB 2.0 port routing, 1 = xHCI
+const XUSB2PRM: u8 = 0xd4; // USB 2.0 ports that may be routed
+const USB3_PSSEN: u8 = 0xd8; // USB 3.0 SuperSpeed enable
+const USB3PRM: u8 = 0xdc; // USB 3.0 ports that may be enabled
+const PORT_SETTLE_MS: u64 = 200;
+
+/// Intel PCH xHCI controllers with EHCI port routing: Panther Point,
+/// Lynx Point (and -LP), Wildcat Point (and -LP).
+pub(super) fn intel_switchable(vendor: u16, device: u16) -> bool {
+    vendor == 0x8086 && matches!(device, 0x1e31 | 0x8c31 | 0x9c31 | 0x8cb1 | 0x9cb1)
+}
+
+/// Routes every switchable port to the xHCI, as Linux does in
+/// `usb_enable_intel_xhci_ports`. Returns whether the routing changed.
+fn route_intel_ports(dev: &pci::Device) -> bool {
+    if !intel_switchable(dev.vendor, dev.device) {
+        return false;
+    }
+    let before = (dev.read32(USB3_PSSEN), dev.read32(XUSB2PR));
+    dev.write32(USB3_PSSEN, dev.read32(USB3PRM));
+    dev.write32(XUSB2PR, dev.read32(XUSB2PRM));
+    let after = (dev.read32(USB3_PSSEN), dev.read32(XUSB2PR));
+    log::info!(
+        "xhci: intel port routing usb3 {:#x} -> {:#x}, usb2 {:#x} -> {:#x}",
+        before.0,
+        after.0,
+        before.1,
+        after.1
+    );
+    before != after
 }
 
 /// An enumerated device and what it offers.

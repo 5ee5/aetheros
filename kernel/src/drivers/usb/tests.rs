@@ -64,3 +64,12 @@ fn keyboard_reports() {
     check_eq!(out.as_slice(), b"hi!\x03A\n\x1b[A".as_slice());
 }
 crate::ktest!("usb", keyboard_reports);
+
+fn intel_port_routing() {
+    use super::xhci::intel_switchable;
+    check!(intel_switchable(0x8086, 0x8c31)); // Lynx Point (C220 / X99-QD4)
+    check!(intel_switchable(0x8086, 0x1e31)); // Panther Point
+    check!(!intel_switchable(0x8086, 0xa36d)); // Cannon Lake: no EHCI
+    check!(!intel_switchable(0x1b36, 0x000d)); // QEMU xHCI
+}
+crate::ktest!("usb", intel_port_routing);
