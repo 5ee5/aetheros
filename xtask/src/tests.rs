@@ -196,6 +196,13 @@ fn local() -> Vec<Scenario> {
             ],
             ..Scenario::new("shell", "test init=/bin/shell")
         },
+        // poweroff enters ACPI S5 with the SLP_TYP from the DSDT's _S5
+        // package, and QEMU shuts down cleanly.
+        Scenario {
+            steps: vec![Expect(r"/ # ", 30), Send("poweroff")],
+            exit: Some(0),
+            ..Scenario::new("poweroff", "test init=/bin/shell")
+        },
         // The same root over NVMe.
         Scenario {
             bus: DiskBus::Nvme,

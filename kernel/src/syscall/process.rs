@@ -227,8 +227,9 @@ pub fn reboot(how: u64) -> SysResult {
     }
     if how == 0 {
         crate::acpi::poweroff();
+        // Still here: the firmware did not power off.
+        Err(Errno::EIO)
     } else {
         crate::acpi::reboot();
     }
-    Ok(0)
 }

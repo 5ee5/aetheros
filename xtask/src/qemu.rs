@@ -70,7 +70,9 @@ impl Machine<'_> {
             DiskBus::Usb => c.args(["-device", "usb-storage,bus=xhci.0,drive=disk0,bootindex=0"]),
         };
         if self.usb_keyboard {
-            c.args(["-device", "usb-kbd,bus=xhci.0"]);
+            // Full speed, like real boot keyboards: its 8-byte EP0 makes the
+            // driver correct the control endpoint's size during enumeration.
+            c.args(["-device", "usb-kbd,bus=xhci.0,usb_version=1"]);
         }
         if self.net {
             // Connections to 10.0.2.100:80 reach a tiny HTTP responder on

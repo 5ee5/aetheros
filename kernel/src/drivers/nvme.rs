@@ -91,19 +91,28 @@ impl Ctrl {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         self.regs.write32(self.sq_doorbell(q.qid), q.tail as u32);
 
-        let slot = 16 * q.head as usize;
-        // SAFETY: CQ slot inside our buffer; the device writes it (volatile).
-        let dw3 = || unsafe { q.cq.ptr::<u32>(slot + 12).read_volatile() };
-        if !poll(TIMEOUT_MS, || (dw3() >> 16) & 1 == q.phase as u32) {
-            log::warn!("nvme: command {opcode:#x} timed out");
-            return Err(IoError::Device);
-        }
-        let status = (dw3() >> 17) & 0x7fff;
-        q.head = (q.head + 1) % QSIZE;
-        if q.head == 0 {
-            q.phase = !q.phase;
-        }
-        self.regs.write32(self.cq_doorbell(q.qid), q.head as u32);
+        // Completions are matched by command ID: one that arrives after its
+        // command timed out is consumed and skipped, never taken as ours.
+        let status = loop {
+            let slot = 16 * q.head as usize;
+            // SAFETY: CQ slot inside our buffer; the device writes it (volatile).
+            let dw3 = || unsafe { q.cq.ptr::<u32>(slot + 12).read_volatile() };
+            if !poll(TIMEOUT_MS, || (dw3() >> 16) & 1 == q.phase as u32) {
+                log::warn!("nvme: command {opcode:#x} timed out");
+                return Err(IoError::Device);
+            }
+            let dw3 = dw3();
+            q.head = (q.head + 1) % QSIZE;
+            if q.head == 0 {
+                q.phase = !q.phase;
+            }
+            self.regs.write32(self.cq_doorbell(q.qid), q.head as u32);
+            let cid = dw3 as u16;
+            if cid == q.cid {
+                break (dw3 >> 17) & 0x7fff;
+            }
+            log::warn!("nvme: skipping late completion for command id {cid}");
+        };
         if status != 0 {
             log::warn!("nvme: command {opcode:#x} failed, status {status:#x}");
             return Err(IoError::Device);
