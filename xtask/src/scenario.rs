@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -201,26 +202,122 @@ impl Console {
     }
 }
 
+/// A connection to the QEMU human monitor.
+struct Monitor {
+    stream: UnixStream,
+}
+
+impl Monitor {
+    fn connect(sock: &Path) -> Result<Self> {
+        let stream = UnixStream::connect(sock).context("connecting to the QEMU monitor")?;
+        stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+        let mut m = Self { stream };
+        m.read_to_prompt();
+        Ok(m)
+    }
+
+    /// Reads until the `(qemu) ` prompt, giving up after two seconds.
+    fn read_to_prompt(&mut self) -> String {
+        let end = Instant::now() + Duration::from_secs(2);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        while Instant::now() < end && !out.ends_with(b"(qemu) ") {
+            match self.stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => {} // read timeout: keep waiting until `end`
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// Runs a command and returns its output (with the echoed command).
+    fn command(&mut self, cmd: &str) -> Result<String> {
+        self.stream.write_all(format!("{cmd}\n").as_bytes())?;
+        Ok(self.read_to_prompt())
+    }
+}
+
 /// Sends one command to the QEMU human monitor.
 fn monitor_command(sock: &Path, cmd: &str) -> Result<()> {
-    use std::os::unix::net::UnixStream;
-    let mut stream = UnixStream::connect(sock).context("connecting to the QEMU monitor")?;
-    stream.set_read_timeout(Some(Duration::from_millis(300)))?;
-    let mut banner = [0u8; 1024];
-    let _ = stream.read(&mut banner);
-    stream.write_all(format!("{cmd}\n").as_bytes())?;
-    let _ = stream.read(&mut banner);
-    Ok(())
+    Monitor::connect(sock)?.command(cmd).map(drop)
+}
+
+/// Where the kernel image is linked; return addresses below it end a walk.
+const KERNEL_BASE: u64 = 0xffff_ffff_8000_0000;
+
+/// Where every vCPU of a guest that stopped making progress is: halted or
+/// running, interrupts on or off, and a frame-pointer backtrace read through
+/// the monitor (the kernel keeps frame pointers).
+fn vcpu_report(sock: &Path, elf: &Path) -> Result<String> {
+    use std::fmt::Write as _;
+    let mut mon = Monitor::connect(sock)?;
+    let regs = mon.command("info registers -a")?;
+    let cpu_re = Regex::new(r"CPU#(\d+)")?;
+    let reg_re = Regex::new(r"\b(RIP|RBP|RFL|HLT)=([0-9a-f]+)")?;
+    let mem_re = Regex::new(r":\s+0x([0-9a-f]+)\s+0x([0-9a-f]+)")?;
+    let starts: Vec<(usize, u32)> = cpu_re
+        .captures_iter(&regs)
+        .filter_map(|c| Some((c.get(0)?.start(), c[1].parse().ok()?)))
+        .collect();
+    let mut report = String::new();
+    for (i, &(start, cpu)) in starts.iter().enumerate() {
+        let section = &regs[start..starts.get(i + 1).map_or(regs.len(), |s| s.0)];
+        let reg = |name: &str| {
+            reg_re
+                .captures_iter(section)
+                .find(|c| &c[1] == name)
+                .and_then(|c| u64::from_str_radix(&c[2], 16).ok())
+        };
+        let (Some(rip), Some(rbp), Some(rflags)) = (reg("RIP"), reg("RBP"), reg("RFL")) else {
+            continue;
+        };
+        // Return addresses are listed one byte back, inside the call, so
+        // they resolve to the calling line rather than the one after it.
+        let mut frames = vec![rip];
+        mon.command(&format!("cpu {cpu}"))?;
+        let mut fp = rbp;
+        // Same walk as the kernel's own panic backtrace, stopping at the
+        // first return address outside the kernel image.
+        for _ in 0..24 {
+            if fp < 0xffff_8000_0000_0000 || !fp.is_multiple_of(8) {
+                break;
+            }
+            let out = mon.command(&format!("x /2gx {fp:#x}"))?;
+            let Some(c) = mem_re.captures(&out) else { break };
+            let (Ok(next), Ok(ret)) =
+                (u64::from_str_radix(&c[1], 16), u64::from_str_radix(&c[2], 16))
+            else {
+                break;
+            };
+            if ret < KERNEL_BASE {
+                break;
+            }
+            frames.push(ret - 1);
+            if next <= fp {
+                break;
+            }
+            fp = next;
+        }
+        let _ = writeln!(
+            report,
+            "cpu {cpu}: {}, interrupts {}",
+            if reg("HLT") == Some(1) { "halted" } else { "running" },
+            if rflags & 0x200 != 0 { "on" } else { "off" }
+        );
+        for line in crate::symbolize::symbolize(elf, &frames) {
+            let _ = writeln!(report, "  {line}");
+        }
+    }
+    Ok(report)
 }
 
 /// Runs one scenario against a prepared disk image. `log_path` receives the
 /// raw serial output.
 pub fn run(s: &Scenario, image: &Path, log_path: &Path, kernel_elf: &Path) -> Result<()> {
+    // Always present: besides input and screenshots, it is how a hung guest
+    // gets diagnosed (see `vcpu_report`).
     let monitor_path = log_path.with_extension("mon");
-    let wants_monitor = s
-        .steps
-        .iter()
-        .any(|st| matches!(st, Step::Monitor(_) | Step::Screen(_) | Step::ScreenChanges(..)));
     let mut shots = 0;
     let mut next_shot_path = || {
         shots += 1;
@@ -236,7 +333,7 @@ pub fn run(s: &Scenario, image: &Path, log_path: &Path, kernel_elf: &Path) -> Re
         net: s.net,
         usb_keyboard: s.usb_keyboard,
         headless: true,
-        monitor: wants_monitor.then(|| monitor_path.clone()),
+        monitor: Some(monitor_path.clone()),
         extra: Vec::new(),
     };
     let mut child = machine
@@ -313,6 +410,10 @@ pub fn run(s: &Scenario, image: &Path, log_path: &Path, kernel_elf: &Path) -> Re
         }
     })();
 
+    // A guest that is still running after a failed step is stuck somewhere:
+    // record where before killing it.
+    let vcpus = (result.is_err() && matches!(child.try_wait(), Ok(None)))
+        .then(|| vcpu_report(&monitor_path, kernel_elf));
     let _ = child.kill();
     let _ = child.wait();
     con.pump(Duration::from_millis(100));
@@ -337,5 +438,10 @@ pub fn run(s: &Scenario, image: &Path, log_path: &Path, kernel_elf: &Path) -> Re
         eprintln!("{l}");
     }
     crate::symbolize::print_backtraces(&con.text, kernel_elf);
+    match vcpus {
+        Some(Ok(report)) => eprint!("---- vCPUs when the step failed ----\n{report}"),
+        Some(Err(e)) => eprintln!("---- vCPUs: could not read them: {e:#} ----"),
+        None => {}
+    }
     bail!("{}", problems.join("; "))
 }
