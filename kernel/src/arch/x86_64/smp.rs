@@ -333,11 +333,8 @@ fn remap_seen_by_all_cpus() {
     while saw_one.load(Ordering::Acquire) < n && time::now_ms() < end {
         crate::sched::yield_now();
     }
-    let old = vmm::with_kernel(|k| {
-        let old = k.unmap(page).unwrap();
-        k.map(page, f2, flags).unwrap();
-        old
-    });
+    // In one store: readers walking the tables right now must find a page.
+    let old = vmm::with_kernel(|k| k.remap(page, f2)).unwrap();
     vmm::flush(page);
     go.store(true, Ordering::Release);
     readers.iter().for_each(|t| t.join());

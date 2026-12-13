@@ -140,6 +140,21 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Points a mapped page at `frame`, keeping its flags, and returns the
+    /// old frame. One store: a concurrent access sees the old frame or the
+    /// new one, never a missing page (unlike `unmap` then `map`). The caller
+    /// flushes the TLB.
+    pub fn remap(&mut self, page: Page, frame: Frame) -> Result<Frame, MapError> {
+        self.check_half(page)?;
+        let e = self.leaf(page, false)?;
+        if *e & PRESENT == 0 {
+            return Err(MapError::NotMapped);
+        }
+        let old = Frame::new(PhysAddr::new(*e & ADDR_MASK));
+        *e = (*e & !ADDR_MASK) | frame.addr().as_u64();
+        Ok(old)
+    }
+
     /// Physical address and permissions behind `va` (handles huge pages).
     pub fn translate(&self, va: VirtAddr) -> Option<(PhysAddr, PageFlags)> {
         let mut t = self.root;
@@ -325,10 +340,20 @@ fn map_write_unmap() {
         with_kernel(|k| k.map(page, frame, PageFlags::empty())),
         Err(MapError::AlreadyMapped)
     );
+    let other = pmm::alloc_zeroed().unwrap();
+    crate::check_eq!(with_kernel(|k| k.remap(page, other)), Ok(frame));
+    flush(page);
+    let t = translate(page.addr());
+    crate::check_eq!(t.map(|(p, _)| p), Some(other.addr()));
+    crate::check!(t.is_some_and(|(_, f)| f.contains(PageFlags::NO_EXECUTE | PageFlags::WRITABLE)));
+    crate::check_eq!(with_kernel(|k| k.remap(page, frame)), Ok(other));
+    flush(page);
+    pmm::free(other);
     crate::check_eq!(with_kernel(|k| k.unmap(page)), Ok(frame));
     flush(page);
     crate::check!(translate(page.addr()).is_none());
     crate::check_eq!(with_kernel(|k| k.unmap(page)), Err(MapError::NotMapped));
+    crate::check_eq!(with_kernel(|k| k.remap(page, frame)), Err(MapError::NotMapped));
     pmm::free(frame);
 }
 crate::ktest!("vmm", map_write_unmap);
